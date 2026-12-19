@@ -29,6 +29,8 @@ const recordManager = new Vue({
       stopCallbackMap: {},
       // 正在检查中的任务锁：{recordId: true}
       checkingMap: {},
+      // 当前活跃录制的实际开始时间戳（毫秒）：{recordId: timestamp}
+      recordingStartTimeMap: {},
       // 录制异常中断的退避信息：{recordId: {failures, lastFailTime}}
       reconnectBackoff: {},
       // 续录状态：{recordId: {targetPath, tempPath}}
@@ -44,10 +46,25 @@ const recordManager = new Vue({
       statusChangeListener: null
     }
   },
+  created () {
+    this._readyResolve = null
+    this._readyPromise = new Promise(resolve => {
+      this._readyResolve = resolve
+    })
+  },
   mounted () {
     console.log(this.$dbs.record.filename)
   },
   methods: {
+    waitForReady (timeoutMs = 10000) {
+      return Promise.race([
+        this._readyPromise || Promise.resolve(),
+        sleep(timeoutMs)
+      ])
+    },
+    getRecordingStartTime (recordId) {
+      return this.recordingStartTimeMap[recordId] || null
+    },
     async init () {
       log.info('初始化录制管理')
       if (!this.hasInit) {
@@ -56,7 +73,14 @@ const recordManager = new Vue({
       } else {
         return
       }
-      await this.fixDatabase()
+      try {
+        await this.fixDatabase()
+      } finally {
+        if (this._readyResolve) {
+          this._readyResolve()
+          this._readyResolve = null
+        }
+      }
       // 获取全局设置
       const gSettings = await getSettings()
       if (gSettings) {
@@ -613,6 +637,7 @@ const recordManager = new Vue({
                 }
               })
             await this.$dbs.record._update_({_id: recordId}, {$set: {status: this.recordStatus.recording}}, {}).then(_ => {
+              this.recordingStartTimeMap[record._id] = Date.now()
               command.run()
               this.stopCallbackMap[record._id] = () => {
                 try {
@@ -834,6 +859,7 @@ const recordManager = new Vue({
     },
     removeStopCallback (recordId) {
       delete this.stopCallbackMap[recordId]
+      delete this.recordingStartTimeMap[recordId]
     },
     stopRecord (recordId) {
       const stopCallback = this.stopCallbackMap[recordId]

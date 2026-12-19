@@ -277,7 +277,7 @@ export default {
           recordUpdated.status = recordManager.recordStatus.recording
           recordUpdated.qualityName = recordHistory.quality.name
           recordUpdated.channelName = recordHistory.channel.name
-          recordUpdated.recordingStartTime = recordHistory.startRecordTime
+          recordUpdated.recordingStartTime = recordManager.getRecordingStartTime(record._id) || Date.now()
         })
         // 发送通知开始录制（可在设置里关闭）
         if (this.globalSettings.enableStartNotice !== false) {
@@ -289,6 +289,9 @@ export default {
           recordUpdated.status = recordManager.recordStatus.recording
           recordUpdated.qualityName = recordHistory.quality.name
           recordUpdated.channelName = recordHistory.channel.name
+          if (!recordUpdated.recordingStartTime) {
+            recordUpdated.recordingStartTime = recordManager.getRecordingStartTime(record._id) || Date.now()
+          }
         })
       }).onEnd((options, record) => {
         this.changeRecordRow(record, recordUpdated => {
@@ -439,6 +442,7 @@ export default {
       })
     },
     async refreshTableData () {
+      await this.$manager.recordManager.waitForReady()
       let page = this.page
       let count = await this.$dbs.record._count_({}).catch(e => {
         if (e) {
@@ -456,14 +460,11 @@ export default {
           this.$message.error('获取录制任务列表失败:' + error.message)
           return
         }
-        this.$nextTick(async _ => {
-          // 为正在录制的任务补上开始时间（该字段不入库，需从录制历史查询）
-          const recordingRows = docs.filter(d => d.status === 1)
-          if (recordingRows.length > 0) {
-            const allHistories = await this.$dbs.recordHistory._find_({status: 1}).catch(() => [])
-            for (const row of recordingRows) {
-              const hist = allHistories.find(h => h.recordId === row._id)
-              if (hist) row.recordingStartTime = hist.startRecordTime
+        this.$nextTick(() => {
+          // 正在录制的时长使用当前会话内存中的实际开始时间，避免启动时残留或续录历史导致时间异常
+          for (const row of docs) {
+            if (row.status === 1) {
+              row.recordingStartTime = this.$manager.recordManager.getRecordingStartTime(row._id)
             }
           }
           this.tableData = docs
