@@ -17,7 +17,9 @@ class HuyaLivePlatform extends LivePlatform {
   }
 
   getId (idOrUrl) {
-    return !this.isUrl(idOrUrl) ? idOrUrl : new RegExp('https?://(?:www\\.|m\\.|)huya.com/([^/?]+)').exec(idOrUrl)[1]
+    if (!this.isUrl(idOrUrl)) return idOrUrl
+    const match = new RegExp('https?://(?:www\\.|m\\.|)huya.com/([^/?]+)').exec(idOrUrl)
+    return match ? match[1] : idOrUrl
   }
 
   /**
@@ -107,7 +109,7 @@ class HuyaLivePlatform extends LivePlatform {
       ffmpegCommandOutputOption: {
         '-headers': `User-Agent: ${this.pcUserAgent}\r\nReferer: https://www.huya.com/`,
         '-i': streamUrl,
-        '-v': 'trace',
+        '-v': 'warning',
         '-c': 'copy',
         '-flvflags': 'add_keyframe_index'
       },
@@ -133,7 +135,11 @@ class HuyaLivePlatform extends LivePlatform {
     const uid = Math.floor(Math.random() * 9999) + 12340000
     const convertUid = ((uid << 8) | (uid >>> 24)) & 0xffffffff
     const seqid = uid + Date.now()
-    const prefix = Buffer.from(decodeURIComponent(fm), 'base64').toString('utf8').split('_')[0]
+    let fmDecoded = fm
+    if (fmDecoded.indexOf('%') > -1) {
+      try { fmDecoded = decodeURIComponent(fmDecoded) } catch (e) {}
+    }
+    const prefix = Buffer.from(fmDecoded, 'base64').toString('utf8').split('_')[0]
     const hash = CryptoJS.MD5(`${seqid}|${ctype}|100`).toString()
     const wsSecret = CryptoJS.MD5(`${prefix}_${convertUid}_${streamInfo.sStreamName}_${hash}_${wsTime}`).toString()
     const host = String(streamInfo.sFlvUrl || '').replace(/^https?:\/\//, '').replace(/\/$/, '')

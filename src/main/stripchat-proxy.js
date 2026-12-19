@@ -15,12 +15,47 @@ const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 
 let keys = {}
 let keysLoaded = false
+let lastSyncAttempt = 0
+const SYNC_COOLDOWN_MS = 60 * 1000
+const MAX_LOG_BYTES = 2 * 1024 * 1024
+
+function isAllowedDoppioUrl (rawUrl) {
+  let url
+  try {
+    url = new URL(rawUrl)
+  } catch (e) {
+    return false
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+  const host = url.hostname.toLowerCase()
+  return /^(?:[a-z0-9-]+\.)*doppiocdn\.(com|org|net|live)$/i.test(host)
+}
+
+async function fetchDoppioSafe (targetUrl, redirectsLeft = 5) {
+  if (!isAllowedDoppioUrl(targetUrl)) {
+    throw new Error('Redirect target not allowed')
+  }
+  const res = await axios.get(targetUrl, {
+    timeout: 15000,
+    headers: {'User-Agent': BROWSER_UA, Referer: 'https://stripchat.com/'},
+    maxRedirects: 0,
+    validateStatus: () => true
+  })
+  const location = res.headers && res.headers.location
+  if (location && [301, 302, 303, 307, 308].includes(res.status)) {
+    if (redirectsLeft <= 0) throw new Error('Too many redirects')
+    const nextUrl = new URL(location, targetUrl).toString()
+    return fetchDoppioSafe(nextUrl, redirectsLeft - 1)
+  }
+  return res
+}
 
 function keysFile () {
   return path.join(app.getPath('userData'), 'stripchat-mouflon-keys.json')
 }
 
 function loadLocalKeys () {
+  keysLoaded = true
   try {
     const file = keysFile()
     if (fs.existsSync(file)) {
@@ -43,6 +78,7 @@ function saveLocalKeys () {
  * 从社区源同步密钥（异步、容错），失败时用本地缓存
  */
 async function syncKeys () {
+  lastSyncAttempt = Date.now()
   for (const source of KEY_SOURCES) {
     try {
       const res = await axios.get(source, {timeout: 10000, headers: {'User-Agent': BROWSER_UA}})
@@ -76,7 +112,8 @@ function ensureKeys () {
 async function ensureKeyFor (pkey) {
   if (!pkey) return false
   if (keys[pkey]) return true
-  // 本地没有 -> 强制重新拉取社区密钥库
+  if (Date.now() - lastSyncAttempt < SYNC_COOLDOWN_MS) return false
+  // 本地没有 -> 强制重新拉取社区密钥库（带冷却时间，避免高频请求 GitHub）
   await syncKeys()
   return !!keys[pkey]
 }
@@ -84,8 +121,12 @@ async function ensureKeyFor (pkey) {
 // 日志（写入 userData，便于诊断断流原因）
 function logLine (msg) {
   try {
+    const logPath = path.join(app.getPath('userData'), 'stripchat-proxy.log')
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size > MAX_LOG_BYTES) {
+      fs.writeFileSync(logPath, '')
+    }
     const line = `[${new Date().toISOString()}] ${msg}\n`
-    fs.appendFileSync(path.join(app.getPath('userData'), 'stripchat-proxy.log'), line)
+    fs.appendFileSync(logPath, line)
   } catch (e) {
     // 忽略
   }
@@ -129,12 +170,15 @@ async function rewritePlaylist (m3u8Text, sourceUrl) {
       const uri = line.slice('#EXT-X-MOUFLON:URI:'.length)
       if (pdkey) {
         const parts = uri.split('_')
-        const enc = parts[parts.length - 2]
-        const dec = decryptSegmentName(enc, pdkey)
-        if (dec) {
-          out.push(uri.replace(enc, dec))
-          decryptedCount++
-          continue
+        if (parts.length >= 2) {
+          const enc = parts[parts.length - 2]
+          const dec = decryptSegmentName(enc, pdkey)
+          if (dec) {
+            parts[parts.length - 2] = dec
+            out.push(parts.join('_'))
+            decryptedCount++
+            continue
+          }
         }
       }
       // 无密钥时跳过该占位行
@@ -161,7 +205,7 @@ function registerStripchatRoutes (server) {
 
   server.get('/gateway/stripchat/m3u8', async (req, res) => {
     const target = req.query.url
-    if (!target || !/^https?:\/\//i.test(target) || !/doppiocdn\.(com|org|net|live)/i.test(target)) {
+    if (!target || !isAllowedDoppioUrl(target)) {
       res.status(400).send('Invalid target')
       return
     }
@@ -170,12 +214,7 @@ function registerStripchatRoutes (server) {
       let upstream = null
       let lastStatus = 0
       for (let attempt = 0; attempt < 3; attempt++) {
-        upstream = await axios.get(target, {
-          timeout: 15000,
-          headers: {'User-Agent': BROWSER_UA, Referer: 'https://stripchat.com/'},
-          maxRedirects: 5,
-          validateStatus: () => true
-        })
+        upstream = await fetchDoppioSafe(target, 5)
         lastStatus = upstream.status
         if (upstream.status === 200) break
         logLine(`上游返回 ${upstream.status}，第 ${attempt + 1} 次重试: ${target.slice(0, 80)}`)
@@ -201,6 +240,10 @@ function registerStripchatRoutes (server) {
 
   // 手动刷新密钥的接口
   server.post('/gateway/stripchat/refresh-keys', async (req, res) => {
+    if (req.headers['x-mplvr-token'] !== process.env.MPLVR_GATEWAY_TOKEN) {
+      res.status(401).send('Unauthorized')
+      return
+    }
     await syncKeys()
     res.json({count: Object.keys(keys).length})
   })

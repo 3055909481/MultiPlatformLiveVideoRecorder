@@ -12,9 +12,9 @@ function wbiHelpers () {
 let wbiKeys = null
 let wbiKeysExpire = 0
 
-async function signedParams (params) {
+async function signedParams (params, headers) {
   if (!wbiKeys || Date.now() > wbiKeysExpire) {
-    const nav = await httpUtil.get('https://api.bilibili.com/x/web-interface/nav')
+    const nav = await httpUtil.get('https://api.bilibili.com/x/web-interface/nav', headers)
     wbiKeys = wbiHelpers().extractWbiKeys(nav.data)
     wbiKeysExpire = Date.now() + 6 * 60 * 60 * 1000
   }
@@ -87,7 +87,7 @@ class BiliBiliVideoDownloadAdapter extends VideoDownloadAdapter {
         }
         let data = null
         try {
-          const wbiParams = await signedParams(Object.assign({}, legacyParams))
+          const wbiParams = await signedParams(Object.assign({}, legacyParams), headers)
           const wbiRes = await httpUtil.postExchange({
             config: {
               method: 'get',
@@ -169,13 +169,13 @@ class BiliBiliVideoDownloadAdapter extends VideoDownloadAdapter {
     return new Promise(async (resolve, reject) => {
       try {
         const headers = await this.requestHeaders()
-        const spaceMatch = /https?:\/\/space\.bilibili\.com\/(\d+)[/?$]/.exec(url)
+        const spaceMatch = /https?:\/\/space\.bilibili\.com\/(\d+)(?:[/?]|$)/.exec(url)
         const listMatch = /https?:\/\/www\.bilibili\.com\/medialist\/play\/(\d+)[/?]/.exec(url)
         if (!spaceMatch && !listMatch) {
           const html = (await httpUtil.get(url, headers)).data
           const videoInfo = parseVideoInfo(html)
           resolve([{
-            id: videoInfo.bvid,
+            id: videoInfo.videoData.bvid || videoInfo.bvid,
             title: videoInfo.videoData.title,
             cover: videoInfo.videoData.pic,
             url: url
@@ -188,7 +188,7 @@ class BiliBiliVideoDownloadAdapter extends VideoDownloadAdapter {
           // 用户主页：2024 起 space/arc/search 必须 WBI 签名
           const mid = spaceMatch[1]
           for (let page = 1; page <= 20; page++) {
-            const params = await signedParams({mid, ps: 50, pn: page, order: 'pubdate', tid: 0, keyword: ''})
+            const params = await signedParams({mid, ps: 50, pn: page, order: 'pubdate', tid: 0, keyword: ''}, headers)
             const res = await httpUtil.postExchange({
               config: {
                 method: 'get',

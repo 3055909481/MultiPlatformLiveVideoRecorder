@@ -27,6 +27,8 @@ const recordManager = new Vue({
       // queue: [],
       // recordQueueIndex: {},
       stopCallbackMap: {},
+      // 正在检查中的任务锁：{recordId: true}
+      checkingMap: {},
       // 录制异常中断的退避信息：{recordId: {failures, lastFailTime}}
       reconnectBackoff: {},
       // 续录状态：{recordId: {targetPath, tempPath}}
@@ -64,9 +66,6 @@ const recordManager = new Vue({
       while (this.checkRunning) {
         // 自动检查由每个录制任务自己的 settings.autoCheck 控制，不再有全局开关
         try {
-          log.info('正在检查...')
-          console.log(this.stopCallbackMap)
-          console.log(Object.keys(this.stopCallbackMap))
           // 查询自动检查且未正在录制的记录
           const records = await this.$dbs.record._find_({'settings.autoCheck': true, status: {$ne: this.recordStatus.recording}}).catch(e => {
             log.error('获取自动检查录制列表失败')
@@ -89,15 +88,14 @@ const recordManager = new Vue({
             deduped.push(r)
           }
           for (const record of deduped) {
-            if (this.stopCallbackMap[record._id]) {
-              // 正在录制，跳过
+            if (this.stopCallbackMap[record._id] || this.checkingMap[record._id]) {
+              // 正在录制或检查中，跳过
               continue
             }
             // 录制任务设置的检查窗口（间隔）时间
             const checkWindow = Number(record.settings.checkWindow)
             if (!record.lastCheckTime || new Date().getTime() > record.lastCheckTime.getTime() + (checkWindow * 1000)) {
               // 当前时间大于上次检查时间+检查窗口，检查并启动录制
-              console.log(`检查${record._id}`)
               this.checkAndStartRecord(record._id)
             }
           }
@@ -105,6 +103,7 @@ const recordManager = new Vue({
           await sleep(this.checkScanWindow)
         } catch (e) {
           log.error('录制检查出错:' + e.message)
+          await sleep(this.checkScanWindow)
         }
       }
     },
@@ -336,6 +335,8 @@ const recordManager = new Vue({
         this.$dbs.recordHistory.$find({recordId: recordId, status: this.recordHistoryStatus.recording}).sort({startRecordTime: -1}).limit(1).then((e, docs) => {
           if (e) {
             reject(e)
+          } else if (!docs || docs.length === 0) {
+            reject(new Error('未找到正在录制的记录'))
           } else {
             resolve({
               qualityName: docs[0].quality.name,
@@ -358,274 +359,306 @@ const recordManager = new Vue({
      * @return {Promise<void>}
      */
     async checkAndStartRecord (recordId, options) {
-      console.log(await this.$dbs.record._find_({_id: recordId}))
-      // 查询是否正在录制，如是则跳过此次操作并抛出异常提示
-      let record = (await this.$dbs.record._find_({_id: recordId}))[0]
-      if (record.status === this.recordStatus.recording) {
-        // 不能重复录制
-        this.handlerListener().error(options, record, new Error('正在录制中,请勿重复操作'))
+      if (this.checkingMap[recordId]) {
         return
       }
-      // 更新上次检查时间
-      this.$dbs.record._update_({_id: record._id}, {$set: {lastCheckTime: new Date()}}, {}).catch(e => {
-        if (e) {
-          console.log('更新上次检查时间出错: ' + e.message)
-        }
-      })
-      // 检查录制文件存储文件夹是否存在
-      if (!fs.existsSync(record.settings.outPutDir)) {
-        // 不存在则弹出提示（自动检查也会弹出）
-        this.handlerListener().error({showMessage: true}, record, new Error(`路径‘${record.settings.outPutDir}’ 不存在！`))
-        return
+      this.checkingMap[recordId] = true
+      const releaseCheckLock = () => {
+        delete this.checkingMap[recordId]
       }
-      // 调用开始检查
-      this.handlerListener().startCheck(options, record)
-      // 获取平台信息
-      const Platform = livePlatform.getPlatform(record.platform.code)
-      // 获取实例
-      const platformRoom = new Platform()
-      // 检查开播状态并返回直播流信息
-      platformRoom.check(record.user, record.settings.preferenceQuality, record.settings.preferenceChannel).then(async result => {
-        if (!result) {
-          // 未开播，调用
-          // this.$message.warning(`${record.user.name} 未开播！`)
-          this.handlerListener().endCheck(options, record, false)
+      let record = null
+      try {
+        // 查询是否正在录制，如是则跳过此次操作并抛出异常提示
+        const foundRecords = await this.$dbs.record._find_({_id: recordId})
+        record = foundRecords && foundRecords[0]
+        if (!record) {
+          releaseCheckLock()
           return
         }
-        if (this.stopCallbackMap[record._id]) {
-          // 已经在录制，放弃本次操作
-          this.handlerListener().endCheck(options, record, true, false)
+        if (record.status === this.recordStatus.recording || this.stopCallbackMap[record._id]) {
+          // 不能重复录制
+          this.handlerListener().error(options, record, new Error('正在录制中,请勿重复操作'))
+          releaseCheckLock()
           return
         }
-        this.handlerListener().endCheck(options, record, true)
-        if ((await this.$dbs.record._count_({_id: recordId})) <= 0) {
-          // 检查过程中任务被删除，放弃
-          this.handlerListener().end(options, record)
-          return
-        }
-        // 生成文件路径 ${outPutDir}/${platformName}/${userName}
-        const fileDir = path.join(record.settings.outPutDir, path.join(illegalPathCharRemove(Platform.platformInfo.name), illegalPathCharRemove(record.user.name)))
-        console.log(fileDir)
-        // 不存在则创建
-        fs.mkdirsSync(fileDir)
-        const fileName = illegalPathCharRemove(`${new Date().Format('yyyy-MM-dd [HH-mm-ss]')} ${result.title}`) + `.${record.settings.fileFormat}`
-        // 输出文件路径
-        let outFilePath = path.join(fileDir, fileName)
-        let actualOutputPath = outFilePath
-        let resumeTarget = null
-
-        // 判断是否可以续录到上次未达分片时长的文件
-        const resumable = await this.findResumableFile(recordId, record.settings, outFilePath)
-        if (resumable) {
-          resumeTarget = resumable.path
-          // 续录模式：本次先录到临时文件，结束后合并回目标文件。
-          // 注意：临时文件必须保留原扩展名（如 xxx.resuming.flv），否则 ffmpeg 无法推断输出格式而报 EINVAL。
-          const ext = path.extname(outFilePath)
-          actualOutputPath = outFilePath.slice(0, -ext.length) + '.resuming' + ext
-          outFilePath = resumeTarget // 历史记录指向最终的目标文件
-          this.resumeState[recordId] = {
-            targetPath: resumeTarget,
-            tempPath: actualOutputPath,
-            targetHistoryId: resumable.historyId,
-            prevStopTime: resumable.stopRecordTime || null
+        // 更新上次检查时间
+        this.$dbs.record._update_({_id: record._id}, {$set: {lastCheckTime: new Date()}}, {}).catch(e => {
+          if (e) {
+            console.log('更新上次检查时间出错: ' + e.message)
           }
-          console.log(`续录模式: 临时=${actualOutputPath} 目标=${resumeTarget}`)
-        } else {
-          delete this.resumeState[recordId]
+        })
+        // 检查录制文件存储文件夹是否存在
+        if (!fs.existsSync(record.settings.outPutDir)) {
+          // 不存在则弹出提示（自动检查也会弹出）
+          this.handlerListener().error({showMessage: true}, record, new Error(`路径‘${record.settings.outPutDir}’ 不存在！`))
+          releaseCheckLock()
+          return
         }
-
-        // 录制历史记录：
-        // - 续录模式：不插入新记录，复用上次那条记录（改回 recording 状态、清空结束时间）。
-        //   这样任何时刻历史里对同一个文件都只有一条记录，不会出现"很近的短片段"假象。
-        // - 普通模式：插入一条新记录。
-        let recordHistoryDoc = null
-        let insertHistoryError = null
-        if (resumeTarget) {
-          // 复用旧记录：状态改回录制中，结束时间清空，更新本次的清晰度/线路
-          await this.$dbs.recordHistory._update_({_id: resumable.historyId}, {
-            $set: {
-              status: this.recordHistoryStatus.recording,
-              stopRecordTime: null,
-              errorMessage: null,
-              quality: result.quality,
-              channel: result.channel
+        // 调用开始检查
+        this.handlerListener().startCheck(options, record)
+        // 获取平台信息
+        const Platform = livePlatform.getPlatform(record.platform.code)
+        // 获取实例
+        const platformRoom = new Platform()
+        // 检查开播状态并返回直播流信息
+        platformRoom.check(record.user, record.settings.preferenceQuality, record.settings.preferenceChannel).then(async result => {
+          try {
+            if (!result) {
+              // 未开播，调用
+              this.handlerListener().endCheck(options, record, false)
+              return
             }
-          }, {}).catch(e => { insertHistoryError = e })
-          recordHistoryDoc = await this.$dbs.recordHistory._find_({_id: resumable.historyId}).then(docs => docs[0]).catch(e => {
-            insertHistoryError = e
-            return null
-          })
-        } else {
-          const recordHistory = {
-            recordId: recordId,
-            file: {
-              name: path.basename(outFilePath),
-              format: record.settings.fileFormat,
-              absolutePath: outFilePath
-            },
-            status: this.recordHistoryStatus.recording,
-            quality: result.quality,
-            channel: result.channel,
-            title: result.title,
-            startRecordTime: new Date(),
-            stopRecordTime: null,
-            errorMessage: null
-          }
-          recordHistoryDoc = await this.$dbs.recordHistory._insert_(recordHistory).catch(e => {
-            insertHistoryError = e
-          })
-        }
-        if (insertHistoryError || !recordHistoryDoc) {
-          // 出错
-          this.handlerListener().error(options, record, insertHistoryError || new Error('录制历史记录操作失败'))
-          return
-        }
-        // 上次自检时间，用于当任务进行中时不断调用回调onDoing
-        let lastSelfCheckTime = null
-        // 调用ffmpeg录制
-        const command = ffmpeg()
-        // 设置全局默认参数
-        // IO 超时时间，单位微秒。原 20 秒对直播流过于激进（HLS 分片间隔+网络抖动
-        // 很容易 20 秒无数据而误判中断），增大到 60 秒以减少网络波动导致的误杀。
-        command.outputOptions('-rw_timeout', 60000000)
-        // 根据不同平台设置不同输出操作
-        Platform.setFFmpegOutputOptions(command, result.ffmpegCommandOutputOption)
-        // 输出格式设置
-        const videoOutPutFormatOptions = Platform.supportVideoOutPutFormats[record.settings.fileFormat]
-        if (!videoOutPutFormatOptions) {
-          // 格式不支持
-          this.handlerListener().error(options, record, Error(`此平台不支持${record.settings.fileFormat}格式视频输出！`))
-          return
-        } else {
-          // 追加视频输出格式参数FFmpegOutputOptions
-          Platform.setFFmpegOutputOptions(command, videoOutPutFormatOptions)
-        }
-        const recordStartTime = Date.now()
-        command.output(actualOutputPath)
-          .on('error', async (e) => {
-            // 续录模式下录制失败：删除临时文件，目标文件保持原样；
-            // 复用的那条记录要恢复成 success + 原结束时间，否则下次找不到它续录。
-            const rState = this.resumeState[recordId]
-            let resumeFailedRevert = false
-            if (rState) {
-              try { if (fs.existsSync(rState.tempPath)) fs.unlinkSync(rState.tempPath) } catch (e2) {}
-              await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
-                $set: {
-                  status: this.recordHistoryStatus.success,
-                  stopRecordTime: rState.prevStopTime || new Date(),
-                  errorMessage: null
-                }
-              }, {}).catch(() => {})
-              resumeFailedRevert = true
+            if (this.stopCallbackMap[record._id]) {
+              // 已经在录制，放弃本次操作
+              this.handlerListener().endCheck(options, record, true, false)
+              return
+            }
+            // 在写入 recordHistory 之前先校验输出格式，避免格式不支持时留下孤立的 recording 记录
+            const videoOutPutFormatOptions = Platform.supportVideoOutPutFormats[record.settings.fileFormat]
+            if (!videoOutPutFormatOptions) {
+              this.handlerListener().error(options, record, Error(`此平台不支持${record.settings.fileFormat}格式视频输出！`))
+              return
+            }
+            this.handlerListener().endCheck(options, record, true)
+            if ((await this.$dbs.record._count_({_id: recordId})) <= 0) {
+              // 检查过程中任务被删除，放弃
+              this.handlerListener().end(options, record)
+              return
+            }
+            // 生成文件路径 ${outPutDir}/${platformName}/${userName}
+            const fileDir = path.join(record.settings.outPutDir, path.join(illegalPathCharRemove(Platform.platformInfo.name), illegalPathCharRemove(record.user.name)))
+            // 不存在则创建
+            fs.mkdirsSync(fileDir)
+            const fileName = illegalPathCharRemove(`${new Date().Format('yyyy-MM-dd [HH-mm-ss]')} ${result.title}`) + `.${record.settings.fileFormat}`
+            // 输出文件路径
+            let outFilePath = path.join(fileDir, fileName)
+            let actualOutputPath = outFilePath
+            let resumeTarget = null
+
+            // 判断是否可以续录到上次未达分片时长的文件
+            const resumable = await this.findResumableFile(recordId, record.settings, outFilePath)
+            if (resumable) {
+              resumeTarget = resumable.path
+              // 续录模式：本次先录到临时文件，结束后合并回目标文件。
+              // 注意：临时文件必须保留原扩展名（如 xxx.resuming.flv），否则 ffmpeg 无法推断输出格式而报 EINVAL。
+              const ext = path.extname(outFilePath)
+              actualOutputPath = outFilePath.slice(0, -ext.length) + '.resuming' + ext
+              outFilePath = resumeTarget // 历史记录指向最终的目标文件
+              this.resumeState[recordId] = {
+                targetPath: resumeTarget,
+                tempPath: actualOutputPath,
+                targetHistoryId: resumable.historyId,
+                prevStopTime: resumable.stopRecordTime || null
+              }
+              console.log(`续录模式: 临时=${actualOutputPath} 目标=${resumeTarget}`)
+            } else {
               delete this.resumeState[recordId]
             }
-            // 计算退避时间：短时间就中断视为网络异常，连续异常时逐步拉长重连间隔，
-            // 避免"中断->立刻重录"风暴产生大量几秒的无效片段。
-            const duration = Date.now() - recordStartTime
-            const backoff = this.computeReconnectBackoff(recordId, duration)
-            console.log({m: 'ffmpeg error!!!', e, durationMs: duration, backoffMs: backoff})
 
-            // 重置状态时把 lastCheckTime 推迟，扫描循环在退避期内不会重录
-            const retryAt = new Date(Date.now() + backoff - (Number(record.settings.checkWindow) || 10) * 1000)
-            await this.$dbs.record._update_({_id: recordId}, {$set: {status: this.recordStatus.waitToCheck, lastCheckTime: retryAt}}, {})
-              .then(async _ => {
-                if (!resumeFailedRevert) {
-                  await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {$set: {status: this.recordHistoryStatus.failed, stopRecordTime: new Date(), errorMessage: e.message}}, {})
+            if (this.stopCallbackMap[record._id] !== undefined) {
+              // 写入历史记录前再次检查并发冲突
+              delete this.resumeState[recordId]
+              console.log({a: '录制冲突，跳过', b: this.stopCallbackMap})
+              return
+            }
+
+            // 录制历史记录：
+            // - 续录模式：不插入新记录，复用上次那条记录（改回 recording 状态、清空结束时间）。
+            //   这样任何时刻历史里对同一个文件都只有一条记录，不会出现"很近的短片段"假象。
+            // - 普通模式：插入一条新记录。
+            let recordHistoryDoc = null
+            let insertHistoryError = null
+            if (resumeTarget) {
+              // 复用旧记录：状态改回录制中，结束时间清空，更新本次的清晰度/线路
+              await this.$dbs.recordHistory._update_({_id: resumable.historyId}, {
+                $set: {
+                  status: this.recordHistoryStatus.recording,
+                  stopRecordTime: null,
+                  errorMessage: null,
+                  quality: result.quality,
+                  channel: result.channel
                 }
-                this.handlerListener().error(options, record, e)
-                this.removeStopCallback(recordId)
-              }).catch(e1 => {
-                this.handlerListener().error(options, record, e1)
-                this.removeStopCallback(recordId)
+              }, {}).catch(e => { insertHistoryError = e })
+              recordHistoryDoc = await this.$dbs.recordHistory._find_({_id: resumable.historyId}).then(docs => docs[0]).catch(e => {
+                insertHistoryError = e
+                return null
               })
-          })
-          .on('end', async () => {
-            // 正常结束，清除该任务的异常中断退避计数
-            delete this.reconnectBackoff[recordId]
-            // 续录模式：把临时文件合并回目标文件
-            const rState = this.resumeState[recordId]
-            let merged = false
-            if (rState) {
-              try {
-                const mergeResult = await this.mergeResumedFile(rState.targetPath, rState.tempPath)
-                merged = mergeResult.ok
-                if (merged) {
-                  // 合并成功：复用的是同一条记录，只需更新结束时间（时长=总时长）
-                  await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {$set: {stopRecordTime: new Date()}}, {})
-                  console.log(`续录合并完成: ${rState.targetPath}`)
-                } else if (mergeResult.standalonePath && fs.existsSync(mergeResult.standalonePath)) {
-                  // 合并失败但本次内容已另存：让这条记录指向真实文件，保证记录与实际一致
+            } else {
+              const recordHistory = {
+                recordId: recordId,
+                file: {
+                  name: path.basename(outFilePath),
+                  format: record.settings.fileFormat,
+                  absolutePath: outFilePath
+                },
+                status: this.recordHistoryStatus.recording,
+                quality: result.quality,
+                channel: result.channel,
+                title: result.title,
+                startRecordTime: new Date(),
+                stopRecordTime: null,
+                errorMessage: null
+              }
+              recordHistoryDoc = await this.$dbs.recordHistory._insert_(recordHistory).catch(e => {
+                insertHistoryError = e
+              })
+            }
+            if (insertHistoryError || !recordHistoryDoc) {
+              // 出错
+              delete this.resumeState[recordId]
+              this.handlerListener().error(options, record, insertHistoryError || new Error('录制历史记录操作失败'))
+              return
+            }
+            // 上次自检时间，用于当任务进行中时不断调用回调onDoing
+            let lastSelfCheckTime = null
+            // 调用ffmpeg录制
+            const command = ffmpeg()
+            // 设置全局默认参数
+            // IO 超时时间，单位微秒。增大到 60 秒以减少网络波动导致的误杀。
+            command.outputOptions('-rw_timeout', 60000000)
+            // 根据不同平台设置不同输出操作
+            Platform.setFFmpegOutputOptions(command, result.ffmpegCommandOutputOption)
+            // 追加视频输出格式参数FFmpegOutputOptions
+            Platform.setFFmpegOutputOptions(command, videoOutPutFormatOptions)
+            const recordStartTime = Date.now()
+            command.output(actualOutputPath)
+              .on('error', async (e) => {
+                // 续录模式下录制失败：删除临时文件，目标文件保持原样；
+                // 复用的那条记录要恢复成 success + 原结束时间，否则下次找不到它续录。
+                const rState = this.resumeState[recordId]
+                let resumeFailedRevert = false
+                if (rState) {
+                  try { if (fs.existsSync(rState.tempPath)) fs.unlinkSync(rState.tempPath) } catch (e2) {}
                   await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
                     $set: {
-                      'file.absolutePath': mergeResult.standalonePath,
-                      'file.name': path.basename(mergeResult.standalonePath)
+                      status: this.recordHistoryStatus.success,
+                      stopRecordTime: rState.prevStopTime || new Date(),
+                      errorMessage: null
                     }
-                  }, {})
-                  console.log(`续录合并失败，记录改指向独立文件: ${mergeResult.standalonePath}`)
+                  }, {}).catch(() => {})
+                  resumeFailedRevert = true
+                  delete this.resumeState[recordId]
                 }
-              } catch (e) {
-                console.log('续录合并异常:', e)
+                // 计算退避时间：短时间就中断视为网络异常，连续异常时逐步拉长重连间隔，
+                // 避免"中断->立刻重录"风暴产生大量几秒的无效片段。
+                const duration = Date.now() - recordStartTime
+                const backoff = this.computeReconnectBackoff(recordId, duration)
+                console.log({m: 'ffmpeg error!!!', e, durationMs: duration, backoffMs: backoff})
+
+                // 重置状态时把 lastCheckTime 推迟，扫描循环在退避期内不会重录
+                const retryAt = new Date(Date.now() + backoff - (Number(record.settings.checkWindow) || 10) * 1000)
+                await this.$dbs.record._update_({_id: recordId}, {$set: {status: this.recordStatus.waitToCheck, lastCheckTime: retryAt}}, {})
+                  .then(async _ => {
+                    if (!resumeFailedRevert) {
+                      await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {$set: {status: this.recordHistoryStatus.failed, stopRecordTime: new Date(), errorMessage: e.message}}, {})
+                    }
+                    this.handlerListener().error(options, record, e)
+                    this.removeStopCallback(recordId)
+                  }).catch(e1 => {
+                    this.handlerListener().error(options, record, e1)
+                    this.removeStopCallback(recordId)
+                  })
+              })
+              .on('end', async () => {
+                // 正常结束，清除该任务的异常中断退避计数
+                delete this.reconnectBackoff[recordId]
+                // 续录模式：把临时文件合并回目标文件
+                const rState = this.resumeState[recordId]
+                let merged = false
+                if (rState) {
+                  try {
+                    const mergeResult = await this.mergeResumedFile(rState.targetPath, rState.tempPath)
+                    merged = mergeResult.ok
+                    if (merged) {
+                      // 合并成功：复用的是同一条记录，恢复为 success 并更新结束时间
+                      await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
+                        $set: {status: this.recordHistoryStatus.success, stopRecordTime: new Date()}
+                      }, {})
+                      console.log(`续录合并完成: ${rState.targetPath}`)
+                    } else if (mergeResult.standalonePath && fs.existsSync(mergeResult.standalonePath)) {
+                      // 合并失败但本次内容已另存：让这条记录指向真实文件，保证记录与实际一致
+                      await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
+                        $set: {
+                          'file.absolutePath': mergeResult.standalonePath,
+                          'file.name': path.basename(mergeResult.standalonePath)
+                        }
+                      }, {})
+                      console.log(`续录合并失败，记录改指向独立文件: ${mergeResult.standalonePath}`)
+                    }
+                  } catch (e) {
+                    console.log('续录合并异常:', e)
+                  }
+                  delete this.resumeState[recordId]
+                }
+                // 录制结束，重置record状态，recordHistory标记成功
+                await this.$dbs.record._update_({_id: recordId}, {$set: {status: this.recordStatus.waitToCheck, lastCheckTime: new Date(), 'user.roomId': (result.roomId ? result.roomId : record.user.roomId)}}, {})
+                  .then(async _ => {
+                    if (!merged) {
+                      await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {$set: {status: this.recordHistoryStatus.success, stopRecordTime: new Date()}}, {})
+                    }
+                    this.handlerListener().end(options, record)
+                    this.removeStopCallback(recordId)
+                  })
+                  .catch(e => {
+                    this.handlerListener().error(options, record, e)
+                    this.removeStopCallback(recordId)
+                  })
+                console.log('end!!!')
+              })
+              .on('stderr', () => {
+                // 每5秒调用一次
+                if (lastSelfCheckTime === null || new Date().getTime() > lastSelfCheckTime + 5000) {
+                  lastSelfCheckTime = new Date().getTime()
+                  this.handlerListener().doing(options, record, recordHistoryDoc)
+                }
+              })
+            await this.$dbs.record._update_({_id: recordId}, {$set: {status: this.recordStatus.recording}}, {}).then(_ => {
+              command.run()
+              this.stopCallbackMap[record._id] = () => {
+                try {
+                  if (command.ffmpegProc && command.ffmpegProc.stdin && command.ffmpegProc.stdin.writable) {
+                    command.ffmpegProc.stdin.write('q')
+                  }
+                } catch (writeErr) {
+                  console.log('停止 ffmpeg 写入失败:', writeErr.message)
+                }
               }
-              delete this.resumeState[recordId]
-            }
-            // 录制结束，重置record状态，recordHistory标记成功
-            await this.$dbs.record._update_({_id: recordId}, {$set: {status: this.recordStatus.waitToCheck, lastCheckTime: new Date(), 'user.roomId': (result.roomId ? result.roomId : record.user.roomId)}}, {})
-              .then(async _ => {
-                if (!merged) {
-                  await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {$set: {status: this.recordHistoryStatus.success, stopRecordTime: new Date()}}, {})
-                }
-                this.handlerListener().end(options, record)
-                this.removeStopCallback(recordId)
-              })
-              .catch(e => {
-                this.handlerListener().error(options, record, e)
-                this.removeStopCallback(recordId)
-              })
-            console.log('end!!!')
-          })
-          .on('stderr', stderrLine => {
-            // console.log(stderrLine)
-            // 每5秒调用一次
-            if (lastSelfCheckTime === null || new Date().getTime() > lastSelfCheckTime + 5000) {
-              lastSelfCheckTime = new Date().getTime()
-              this.handlerListener().doing(options, record, recordHistoryDoc)
-            }
-          })
-        if (this.stopCallbackMap[record._id] !== undefined) {
-          // 多次检查，检查期间有其他检查已经在录制，放弃本次操作
-          console.log({a: '录制冲突，跳过', b: this.stopCallbackMap})
-          return
-        }
-        await this.$dbs.record._update_({_id: recordId}, {$set: {status: this.recordStatus.recording}}, {}).then(_ => {
-          command.run()
-          this.stopCallbackMap[record._id] = () => {
-            command.ffmpegProc && command.ffmpegProc.stdin.write('q')
+              if (record.settings.autoFragment) {
+                // 启动分片
+                this.startAutoFragment(recordId)
+              }
+              this.handlerListener().start(options, record, recordHistoryDoc)
+            }).catch(e => {
+              this.handlerListener().error(options, record, e)
+              this.removeStopCallback(recordId)
+            })
+          } finally {
+            releaseCheckLock()
           }
-          if (record.settings.autoFragment) {
-            // 启动分片
-            this.startAutoFragment(recordId)
-          }
-          this.handlerListener().start(options, record, recordHistoryDoc)
         }).catch(e => {
+          releaseCheckLock()
           this.handlerListener().error(options, record, e)
-          this.removeStopCallback(recordId)
         })
-      }).catch(e => {
-        this.handlerListener().error(options, record, e)
-      })
+      } catch (e) {
+        releaseCheckLock()
+        if (record) this.handlerListener().error(options, record, e)
+      }
     },
     async startAutoFragment (recordId) {
       console.log('分片录制任务')
       const startRecordTime = new Date().getTime()
       while (this.stopCallbackMap[recordId]) {
         const record = (await this.$dbs.record._find_({_id: recordId}))[0]
+        if (!record) break
         const fragmentLength = !record.settings.fragmentLength ? 1800 : record.settings.fragmentLength
         if (record.settings.autoFragment && (new Date().getTime() - startRecordTime) > fragmentLength * 1000) {
           console.log('启动分片')
           // 分片停止当前录制，启动新录制(不传递options)
           this.stopRecord(recordId)
-          while (await this.isRecording(recordId)) {
+          let waitMs = 0
+          while (await this.isRecording(recordId) && waitMs < 30000) {
             await sleep(100)
+            waitMs += 100
           }
           this.checkAndStartRecord(recordId)
           break
@@ -703,11 +736,35 @@ const recordManager = new Vue({
           .output(mergedPath)
           .on('end', () => {
             try {
-              if (fs.existsSync(mergedPath) && fs.statSync(mergedPath).size > 0) {
-                fs.copyFileSync(mergedPath, targetPath)
+              if (!fs.existsSync(mergedPath) || fs.statSync(mergedPath).size === 0) {
+                // 合并产物为空，降级为保留本次临时文件作为独立文件，避免静默丢失
+                if (fs.existsSync(mergedPath)) fs.unlinkSync(mergedPath)
+                if (fs.existsSync(listPath)) fs.unlinkSync(listPath)
+                let standalonePath = null
+                try {
+                  const ext2 = path.extname(tempPath)
+                  standalonePath = tempPath.slice(0, -ext2.length - '.resuming'.length) + ext2
+                  if (fs.existsSync(standalonePath)) {
+                    standalonePath = tempPath.slice(0, -ext2.length - '.resuming'.length) + '_' + Date.now() + ext2
+                  }
+                  if (fs.existsSync(tempPath)) fs.renameSync(tempPath, standalonePath)
+                } catch (e2) {
+                  standalonePath = null
+                }
+                resolve({ok: false, standalonePath})
+                return
               }
-              fs.unlinkSync(tempPath)
-              if (fs.existsSync(mergedPath)) fs.unlinkSync(mergedPath)
+              try {
+                fs.renameSync(mergedPath, targetPath)
+              } catch (renameErr) {
+                if (renameErr && renameErr.code === 'EXDEV') {
+                  fs.copyFileSync(mergedPath, targetPath)
+                  fs.unlinkSync(mergedPath)
+                } else {
+                  throw renameErr
+                }
+              }
+              if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath)
               if (fs.existsSync(listPath)) fs.unlinkSync(listPath)
               resolve({ok: true})
             } catch (e) {
@@ -776,7 +833,7 @@ const recordManager = new Vue({
       })
     },
     removeStopCallback (recordId) {
-      this.stopRecord(recordId)
+      delete this.stopCallbackMap[recordId]
     },
     stopRecord (recordId) {
       const stopCallback = this.stopCallbackMap[recordId]

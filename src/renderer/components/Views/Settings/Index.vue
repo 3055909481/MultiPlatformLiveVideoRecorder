@@ -175,7 +175,7 @@ export default {
       ],
       fragmentLengthOptions: [
         {label: '30分钟', value: 1800}, {label: '1小时', value: 3600},
-        {label: '1小时30分钟', value: 4800}, {label: '2小时', value: 7200}
+        {label: '1小时30分钟', value: 5400}, {label: '2小时', value: 7200}
       ]
     }
   },

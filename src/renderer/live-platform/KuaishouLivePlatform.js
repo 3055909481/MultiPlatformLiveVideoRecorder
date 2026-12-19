@@ -5,7 +5,7 @@ function parseInitialState (html) {
   const match = /window\.__INITIAL_STATE__\s*=\s*([\s\S]*?);\s*<\/script>/.exec(html)
   if (!match) return null
   try {
-    const text = match[1].replace(/undefined/g, 'null')
+    const text = match[1].replace(/:\s*undefined\b/g, ':null')
     return JSON.parse(text)
   } catch (e) {
     return null
@@ -130,7 +130,7 @@ class KuaishouLivePlatform extends LivePlatform {
       ffmpegCommandOutputOption: {
         '-headers': `User-Agent: ${this.pcUserAgent}\r\nReferer: https://live.kuaishou.com/`,
         '-i': streamUrl,
-        '-v': 'trace',
+        '-v': 'warning',
         '-c': 'copy'
       },
       title: resolveTitle(room) || user.name,

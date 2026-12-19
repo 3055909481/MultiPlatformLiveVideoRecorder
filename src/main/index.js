@@ -23,14 +23,22 @@ global.__static = process.env.NODE_ENV === 'development'
   : path.join(__dirname, '/static').replace(/\\/g, '\\\\')
 // 全局错误捕捉
 const errorHandler = (err) => {
-  console.error('uncaught', err)
-  fs.writeFileSync(`uncaught-${Date.now()}.log`, err.stack)
+  const detail = (err && err.stack) ? err.stack : String(err)
+  console.error('uncaught', detail)
+  try {
+    const logDir = app && app.isReady() ? app.getPath('userData') : process.cwd()
+    fs.writeFileSync(path.join(logDir, `uncaught-${Date.now()}.log`), detail)
+  } catch (writeErr) {
+    console.error('failed to write uncaught log:', writeErr)
+  }
 }
 process.on('uncaughtException', errorHandler)
 process.on('unhandledRejection', errorHandler)
 
 let mainWindow
 let tray = null
+let closeFallbackTimer = null
+let ipcRegistered = false
 const winURL = process.env.NODE_ENV === 'development'
   ? `http://localhost:9080`
   : `file://${__dirname}/index.html`
@@ -65,6 +73,7 @@ function evaluateDouyuSign (rid, code, did, t10) {
       if (timer) clearTimeout(timer)
       if (win && !win.isDestroyed()) win.destroy()
       IpcMainUtil.sendToRenderer(mainWindow, IpcChannel.getDouyuSignReply, rid, success, data)
+      resolve()
     }
     timer = setTimeout(() => finish(false, null), 20000)
     try {
@@ -128,75 +137,6 @@ function extractDouyinStreamsFromDom () {
 const douyinStreamScript = '(' + extractDouyinStreamsFromDom.toString() + ')()'
 
 /**
- * 从直播间页面自身渲染的数据里提取主播信息（Next.js/Nuxt 等框架）。
- * 在页面上下文执行，可绕开被 Cloudflare 拦截的 API 请求。
- */
-function extractStripchatPageData () {
-  const html = document.documentElement.outerHTML || ''
-  const result = {streamName: '', viewServers: {}, isLive: false, status: '', topic: '', username: ''}
-
-  // 递归在对象里找包含 streamName 的节点
-  const findByKey = (obj, key, depth) => {
-    if (!obj || typeof obj !== 'object' || depth > 12) return null
-    if (Object.prototype.hasOwnProperty.call(obj, key) && obj[key]) return obj
-    for (const k of Object.keys(obj)) {
-      const v = obj[k]
-      if (v && typeof v === 'object') {
-        const found = findByKey(v, key, depth + 1)
-        if (found) return found
-      }
-    }
-    return null
-  }
-
-  // 常见框架全局数据
-  const globals = ['__NEXT_DATA__', '__NUXT__', '__INITIAL_STATE__', '__PRELOADED_STATE__', '__APOLLO_STATE__']
-  let camNode = null
-  for (const g of globals) {
-    try {
-      const data = window[g]
-      if (!data) continue
-      camNode = findByKey(data, 'streamName', 0)
-      if (camNode) break
-    } catch (e) {
-      // 忽略
-    }
-  }
-
-  if (camNode) {
-    result.streamName = camNode.streamName || ''
-    if (camNode.viewServers) result.viewServers = camNode.viewServers
-    if (camNode.topic) result.topic = camNode.topic
-  }
-
-  // HTML 正则兜底（RSC/转义 JSON）
-  if (!result.streamName) {
-    const streamMatch = /\\?"streamName\\?"\s*:\s*\\?"([^"\\]+)\\?"/.exec(html)
-    if (streamMatch) result.streamName = streamMatch[1]
-    const serverMatch = /\\?"flashphoner-hls\\?"\s*:\s*\\?"([^"\\]+)\\?"/.exec(html)
-    if (serverMatch) result.viewServers = {'flashphoner-hls': serverMatch[1]}
-  }
-
-  // 直播状态
-  const statusMatch = /\\?"status\\?"\s*:\s*\\?"(public|private|off|idle|groupShow|p2p[^"\\]*)\\?"/.exec(html)
-  if (statusMatch) {
-    result.status = statusMatch[1]
-    result.isLive = result.status === 'public'
-  }
-  const isLiveMatch = /\\?"isLive\\?"\s*:\s*(true|false)/.exec(html)
-  if (isLiveMatch) result.isLive = isLiveMatch[1] === 'true'
-  // topic
-  if (!result.topic) {
-    const topicMatch = /\\?"topic\\?"\s*:\s*\\?"([^"\\]+)\\?"/.exec(html)
-    if (topicMatch) result.topic = topicMatch[1]
-  }
-
-  return JSON.stringify(result)
-}
-
-const stripchatPageDataScript = '(' + extractStripchatPageData.toString() + ')()'
-
-/**
  * 只有抓到真实流地址才算成功；空 streams 说明数据还没渲染或遇到验证码
  */
 function parseDouyinResult (result) {
@@ -240,11 +180,12 @@ function createWindow () {
     // mainWindow.webContents.openDevTools()
     mainWindow.show()
   })
-  let closeFallbackTimer = null
   mainWindow.on('close', event => {
     if (closeFallbackTimer) return
     // 通知 renderer 停止任务并自行退出；如果 renderer 已崩溃或没有响应，
     // 3 秒后强制销毁窗口，避免出现关不掉的“僵尸窗口”。
+    // renderer 收到 stopAllTasks 后会回传 stopAllTasksAck 取消该定时器，
+    // 避免打断退出确认弹窗或正在进行的优雅停录/续录合并。
     event.preventDefault()
     IpcMainUtil.stopAllTasks()
     closeFallbackTimer = setTimeout(() => {
@@ -262,6 +203,20 @@ function createWindow () {
     tray = null
     mainWindow = null
   })
+}
+
+function registerIpcHandlers () {
+  if (ipcRegistered) return
+  ipcRegistered = true
+
+  // renderer 已响应关闭事件，取消无响应兜底强杀定时器
+  IpcMainUtil.on(IpcChannel.stopAllTasksAck, () => {
+    if (closeFallbackTimer) {
+      clearTimeout(closeFallbackTimer)
+      closeFallbackTimer = null
+    }
+  })
+
   // 斗鱼动态签名（浏览器沙箱内执行）
   IpcMainUtil.on(IpcChannel.getDouyuSign, async (event, rid, code, did, t10) => {
     await evaluateDouyuSign(rid, code, did, t10)
@@ -271,19 +226,39 @@ function createWindow () {
   registerUpdateHandlers()
 
   // 抖音过验证码弹窗
-  let browserWindow
+  let browserWindow = null
+  let activeDouyinFinish = null
   // 接收renderer事件，抖音获取房间信息
-  IpcMainUtil.on(IpcChannel.getDouyinRoomData, async (event, url) => {
+  IpcMainUtil.on(IpcChannel.getDouyinRoomData, (event, url) => {
+    let replied = false
+    let timeoutTimer = null
+    let hasSetShowWindowDelay = false
+
+    const finish = (success, data) => {
+      if (replied) return
+      replied = true
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer)
+        timeoutTimer = null
+      }
+      if (activeDouyinFinish === finish) activeDouyinFinish = null
+      if (browserWindow && !browserWindow.isDestroyed()) {
+        browserWindow.destroy()
+      }
+      browserWindow = null
+      IpcMainUtil.sendToRenderer(mainWindow, IpcChannel.getDouyinRoomDataReply, url, success, data)
+    }
+
     try {
-      if (browserWindow && !browserWindow.destroyed()) {
-        // 已有窗口打开, 销毁
-        IpcMainUtil.sendToRenderer(mainWindow, IpcChannel.getDouyinRoomDataReply, url, false)
+      if (activeDouyinFinish) {
+        activeDouyinFinish(false)
+      } else if (browserWindow && !browserWindow.isDestroyed()) {
         browserWindow.destroy()
         browserWindow = null
       }
-      let failed = true
-      let hasSetShowWindowDelay = false
-      browserWindow = new BrowserWindow({
+      activeDouyinFinish = finish
+
+      const win = new BrowserWindow({
         parent: mainWindow,
         height: 600,
         width: 1000,
@@ -298,145 +273,59 @@ function createWindow () {
           enableRemoteModule: false
         }
       })
+      browserWindow = win
+
       // 数据渲染需要时间，轮询重试直到拿到流地址
       const pollStreamData = (attemptsLeft) => {
-        if (!browserWindow || browserWindow.isDestroyed() || attemptsLeft <= 0) return
-        browserWindow.webContents.executeJavaScript(douyinStreamScript, true).then((result) => {
+        if (replied || win.isDestroyed() || attemptsLeft <= 0) return
+        win.webContents.executeJavaScript(douyinStreamScript, true).then((result) => {
+          if (replied) return
           const data = parseDouyinResult(result)
           if (data) {
-            IpcMainUtil.sendToRenderer(mainWindow, IpcChannel.getDouyinRoomDataReply, url, true, JSON.stringify(data))
-            if (browserWindow) {
-              browserWindow.destroy()
-              browserWindow = null
-            }
-            failed = false
+            finish(true, JSON.stringify(data))
             return
           }
-          if (!browserWindow || browserWindow.isDestroyed()) return
+          if (win.isDestroyed()) return
           if (!hasSetShowWindowDelay && attemptsLeft <= 6) {
             // 仍未拿到数据，显示窗口让用户通过验证码
-            browserWindow.show()
+            win.show()
             hasSetShowWindowDelay = true
           }
           setTimeout(() => pollStreamData(attemptsLeft - 1), 800)
         }).catch(() => {
-          setTimeout(() => pollStreamData(attemptsLeft - 1), 800)
+          if (!replied && !win.isDestroyed()) {
+            setTimeout(() => pollStreamData(attemptsLeft - 1), 800)
+          }
         })
       }
-      browserWindow.loadURL(url)
-      browserWindow.webContents.on('dom-ready', () => {
+      win.loadURL(url)
+      win.webContents.on('dom-ready', () => {
         // 页面刷新会重新触发，避免重复轮询
-        if (!hasSetShowWindowDelay && !browserWindow.__douyinPolling) {
-          browserWindow.__douyinPolling = true
+        if (!hasSetShowWindowDelay && !win.__douyinPolling) {
+          win.__douyinPolling = true
           pollStreamData(15)
         }
       })
-      browserWindow.on('close', (closeEvent) => {
+      win.on('close', (closeEvent) => {
+        if (replied) return
         closeEvent.preventDefault()
-        browserWindow.webContents.executeJavaScript(douyinStreamScript, true).then((result) => {
+        win.webContents.executeJavaScript(douyinStreamScript, true).then((result) => {
           const data = parseDouyinResult(result)
           if (data) {
-            IpcMainUtil.sendToRenderer(mainWindow, IpcChannel.getDouyinRoomDataReply, url, true, JSON.stringify(data))
+            finish(true, JSON.stringify(data))
           } else {
-            IpcMainUtil.sendToRenderer(mainWindow, IpcChannel.getDouyinRoomDataReply, url, false)
+            finish(false)
           }
-          if (browserWindow) {
-            browserWindow.destroy()
-            browserWindow = null
-          }
-          failed = false
+        }).catch(() => {
+          finish(false)
         })
       })
-      // 超时未响应关闭窗口，返回失败,6秒
-      await new Promise(resolve => {
-        setTimeout(() => {
-          if (failed && browserWindow) {
-            browserWindow.destroy()
-            browserWindow = null
-          }
-          IpcMainUtil.sendToRenderer(mainWindow, IpcChannel.getDouyinRoomDataReply, url, false)
-          resolve()
-        }, 60000)
-      })
+      // 超时未响应关闭窗口，返回失败
+      timeoutTimer = setTimeout(() => {
+        finish(false)
+      }, 60000)
     } catch (e) {
-      IpcMainUtil.sendToRenderer(mainWindow, IpcChannel.getDouyinRoomDataReply, url, false)
-    }
-  })
-
-  // 通用浏览器抓取：用浏览器窗口加载页面，在真实 Chromium 上下文里 fetch API，
-  // 用浏览器自身的 TLS 指纹与 Cookie 绕过 Cloudflare 对 Node.js 的拦截。
-  const REAL_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-  IpcMainUtil.on(IpcChannel.browserFetch, async (event, token, pageUrl, apiUrl) => {
-    let fetchWindow = null
-    try {
-      fetchWindow = new BrowserWindow({
-        parent: mainWindow,
-        // 可见窗口更容易通过 Cloudflare 的可见性检测，加载成功后立即关闭
-        show: true,
-        width: 900,
-        height: 600,
-        webPreferences: {
-          nodeIntegration: false,
-          contextIsolation: true,
-          sandbox: true,
-          webSecurity: true,
-          enableRemoteModule: false
-        }
-      })
-      // 去掉 Electron 标识，否则 Cloudflare 直接判定为机器人
-      fetchWindow.webContents.setUserAgent(REAL_UA)
-
-      await fetchWindow.loadURL(pageUrl)
-
-      // 等待 Cloudflare 挑战完成：页面标题不再是"Just a moment"/验证码，且停留一段时间
-      let pageTitle = ''
-      for (let i = 0; i < 12; i++) {
-        await new Promise(resolve => setTimeout(resolve, 1000))
-        let title = ''
-        try {
-          title = await fetchWindow.webContents.executeJavaScript('document.title', true)
-        } catch (e) {
-          continue
-        }
-        pageTitle = title || ''
-        if (!/just a moment|attention required|checking your browser|验证|checking/i.test(pageTitle)) {
-          // 标题正常，再稳一会儿让 Cookie 种下
-          await new Promise(resolve => setTimeout(resolve, 1500))
-          break
-        }
-      }
-
-      // 在页面上下文里请求 API：同源 + 浏览器 TLS 指纹 + 浏览器自动携带 Cookie
-      const script = `(async () => {
-        const resp = await fetch(${JSON.stringify(apiUrl)}, {
-          headers: {'Accept': 'application/json, text/plain, */*', 'Referer': ${JSON.stringify(pageUrl)}},
-          credentials: 'include'
-        });
-        const text = await resp.text();
-        return JSON.stringify({status: resp.status, body: text});
-      })()`
-      const result = await fetchWindow.webContents.executeJavaScript(script, true)
-      // 附加页面标题用于诊断：标题是挑战页说明连页面都被拦，是正常标题则是API请求特征问题
-      let resultObj = {}
-      try { resultObj = JSON.parse(result) } catch (e) { resultObj = {status: 0, body: result} }
-      resultObj.pageTitle = pageTitle
-
-      // API 被拦时，直接从页面自身渲染的数据里提取主播信息作为兜底
-      if (resultObj.status === 403 || resultObj.status === 418 || !resultObj.body) {
-        try {
-          const pageDataStr = await fetchWindow.webContents.executeJavaScript(stripchatPageDataScript, true)
-          resultObj.pageData = JSON.parse(pageDataStr)
-        } catch (e) {
-          resultObj.pageData = null
-        }
-      }
-      IpcMainUtil.sendToRenderer(mainWindow, IpcChannel.browserFetchReply, token, true, JSON.stringify(resultObj))
-    } catch (e) {
-      IpcMainUtil.sendToRenderer(mainWindow, IpcChannel.browserFetchReply, token, false, e.message)
-    } finally {
-      if (fetchWindow && !fetchWindow.isDestroyed()) {
-        fetchWindow.destroy()
-      }
+      finish(false)
     }
   })
 }
@@ -446,12 +335,18 @@ function createTray () {
   let menu = Menu.buildFromTemplate([
     {
       label: '显示/隐藏 窗口',
-      click: () => mainWindow.isVisible() ? mainWindow.hide() : mainWindow.show()
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.isVisible() ? mainWindow.hide() : mainWindow.show()
+        }
+      }
     }
   ])
   tray.setContextMenu(menu)
   tray.setToolTip(getAppName())
-  tray.on('click', () => mainWindow.show())
+  tray.on('click', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show()
+  })
 }
 
 function getTrayImageFileName () {
@@ -491,13 +386,15 @@ function startGatewayExchangeServer () {
   // 内嵌服务支持修改 UA / 携带 Cookie
   const expressServer = express()
   expressServer.use((req, res, next) => {
-    // 只允许来自 file:// 页面（Origin: null）的请求
+    // 只允许来自 file:// 页面（Origin: null）及开发服务器的请求
     const origin = req.headers.origin
-    if (origin && origin !== 'null' && !origin.startsWith('file://')) {
+    const isDevOrigin = process.env.NODE_ENV === 'development' && origin === 'http://localhost:9080'
+    const isAllowed = !origin || origin === 'null' || origin.startsWith('file://') || isDevOrigin
+    if (!isAllowed) {
       res.status(403).send('Forbidden origin')
       return
     }
-    res.header('Access-Control-Allow-Origin', 'null')
+    res.header('Access-Control-Allow-Origin', origin || 'null')
     res.header('Access-Control-Allow-Methods', 'GET,POST')
     res.header('Access-Control-Allow-Headers', 'Content-Type,X-MPLVR-Token')
     if (req.method === 'OPTIONS') {
@@ -556,7 +453,10 @@ function startGatewayExchangeServer () {
   // Stripchat Mouflon 解密代理
   registerStripchatRoutes(expressServer)
 
-  expressServer.listen(getGatewayExchangeServerPort(), '127.0.0.1')
+  const server = expressServer.listen(getGatewayExchangeServerPort(), '127.0.0.1')
+  server.on('error', err => {
+    console.error('Gateway server error:', err)
+  })
 }
 
 function init () {
@@ -564,6 +464,7 @@ function init () {
     // 如果已存在托盘，销毁后再创建
     tray.destroy()
   }
+  registerIpcHandlers()
   createTray()
   createWindow()
   startGatewayExchangeServer()

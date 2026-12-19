@@ -37,7 +37,6 @@ const downloadManager = new Vue({
       while (this.downloadListenerRunning) {
         try {
           // 监听下载任务
-          log.info('监听下载任务...')
           const downloadRecords = await this.$dbs.downloadRecord.$find_({status: this.downloadRecordStatus.waiting}).sort({createTime: 1}).limit(this.maxConcurrentDownloadNum).execute()
           for (let downloadRecord of downloadRecords) {
             // 开始下载
@@ -55,6 +54,7 @@ const downloadManager = new Vue({
           await sleep(1000)
         } catch (e) {
           console.log('下载任务入队出错：', e)
+          await sleep(1000)
         }
       }
     },
@@ -69,7 +69,12 @@ const downloadManager = new Vue({
       }
     },
     async startDownload (downloadRecordId) {
-      const downloadRecord = (await this.$dbs.downloadRecord._find_({_id: downloadRecordId}))[0]
+      const found = await this.$dbs.downloadRecord._find_({_id: downloadRecordId})
+      const downloadRecord = found && found[0]
+      if (!downloadRecord) {
+        this.removeFromQueue(downloadRecordId)
+        return
+      }
       await this.updateParsingDownloadStatus(downloadRecordId)
       const Adapter = videoDownloadAdapters.getAdapter(downloadRecord.adapter.code)
       if (!Adapter) {
@@ -102,6 +107,8 @@ const downloadManager = new Vue({
       let videoTotalTime = null
       // 视频已下载完成时长（秒）
       let videoDownloadedTime = null
+      // 上次写入进度的时间戳（节流，避免每秒大量写入 NeDB）
+      let lastProgressUpdateTime = 0
       // 调用ffmpeg下载
       const command = ffmpeg()
       // 设置全局默认参数
@@ -126,6 +133,12 @@ const downloadManager = new Vue({
       command.output(filePath)
         .on('error', async e => {
           console.log(e)
+          // 手动取消时不要把 cancel 状态覆盖为 failed
+          if (isCanceled) {
+            this.removeStopCallback(downloadRecordId)
+            this.removeFromQueue(downloadRecordId)
+            return
+          }
           await this.updateFailedDownloadStatus(downloadRecordId, new Error(`下载失败：${e.message}`))
           // 移除停止回调
           this.removeStopCallback(downloadRecordId)
@@ -162,16 +175,15 @@ const downloadManager = new Vue({
             const find = currentTimeRegexp.exec(line)
             if (find) {
               const videoCurrentTime = find[1] * 60 * 60 + find[2] * 60 + find[3] * 1
-              if (videoCurrentTime != null && typeof videoCurrentTime === 'number') {
+              if (videoCurrentTime != null && typeof videoCurrentTime === 'number' && videoTotalTime > 0) {
                 // 保存当前下载时长
                 videoDownloadedTime = videoCurrentTime
-                // 进度保留四位小数，百分比保留两位小数
-                let progress = String(Math.ceil(videoCurrentTime / videoTotalTime * 10000) / 10000)
-                try {
-                  progress = Number(/(0\.\d{4})/.exec(progress)[1])
+                // 节流：每 2 秒最多写入一次数据库
+                const now = Date.now()
+                if (now - lastProgressUpdateTime >= 2000) {
+                  lastProgressUpdateTime = now
+                  const progress = Math.min(1, Math.max(0, Math.round((videoCurrentTime / videoTotalTime) * 10000) / 10000))
                   await this.updateDownloadingDownloadProgress(downloadRecordId, progress)
-                } catch (ignore) {
-                  //
                 }
               }
             }
@@ -183,8 +195,14 @@ const downloadManager = new Vue({
       // 强制停止下载任务回调
       this.stopFfmpegDownloadCallback[downloadRecordId] = async () => {
         isCanceled = true
-        command.ffmpegProc && command.ffmpegProc.stdin.write('q')
-        // 标记为失败
+        try {
+          if (command.ffmpegProc && command.ffmpegProc.stdin && command.ffmpegProc.stdin.writable) {
+            command.ffmpegProc.stdin.write('q')
+          }
+        } catch (writeErr) {
+          console.log('停止下载 ffmpeg 写入失败:', writeErr.message)
+        }
+        // 标记为取消
         await this.updateCancelDownloadStatus(downloadRecordId)
       }
     },
@@ -214,10 +232,17 @@ const downloadManager = new Vue({
           downloadFinishedTime: new Date()
         })
       }
-      const newDoc = await this.$dbs.downloadRecord._insert_(downloadRecords).catch(e => {
+      const newDocs = await this.$dbs.downloadRecord._insert_(downloadRecords).catch(e => {
         this.$message.error('添加下载任务失败')
+        return null
       })
-      await this.updateAddDownloadRecordStatus(newDoc._id)
+      if (Array.isArray(newDocs)) {
+        for (const doc of newDocs) {
+          await this.updateAddDownloadRecordStatus(doc._id)
+        }
+      } else if (newDocs && newDocs._id) {
+        await this.updateAddDownloadRecordStatus(newDocs._id)
+      }
     },
     addDownloadChangeListener (listener) {
       this.downloadChangeListener = listener
@@ -247,7 +272,8 @@ const downloadManager = new Vue({
       })
     },
     stopAll () {
-      for (let id of this.queue) {
+      const ids = this.queue.slice()
+      for (let id of ids) {
         this.cancelDownload(id)
       }
     },

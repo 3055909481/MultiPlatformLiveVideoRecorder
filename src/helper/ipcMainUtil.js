@@ -5,11 +5,11 @@ const IpcMainUtil = {
   stopAllTasks: () => {
     BrowserWindow.getAllWindows()
       .forEach(window_ => {
-        window_.webContents.send(IpcChannel.stopAllTasks, 'stopAllTasks')
+        if (!window_.isDestroyed()) window_.webContents.send(IpcChannel.stopAllTasks, 'stopAllTasks')
       })
   },
   sendToRenderer: (window, channel, ...args) => {
-    window.webContents.send(channel, ...args)
+    if (window && !window.isDestroyed()) window.webContents.send(channel, ...args)
   },
   sendToAll: (channel, ...args) => {
     BrowserWindow.getAllWindows().forEach(window_ => {

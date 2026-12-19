@@ -8,8 +8,17 @@ const douyinHelpers = () => (typeof window !== 'undefined' ? window.__MPLVR_HELP
 
 function getRoomDataFromWindow (liveUrl) {
   return new Promise((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      ipcRendererUtil.removeListener(IpcChannel.getDouyinRoomDataReply, listener)
+      reject(new Error('获取直播流信息超时'))
+    }, 65000)
     const listener = (event, url_, success, data) => {
-      if (liveUrl !== url_) return
+      if (liveUrl !== url_ || settled) return
+      settled = true
+      clearTimeout(timer)
       ipcRendererUtil.removeListener(IpcChannel.getDouyinRoomDataReply, listener)
       if (success) resolve(data)
       else reject(new Error('获取直播流信息失败'))
@@ -163,6 +172,10 @@ class DouyinLivePlatform extends LivePlatform {
       try {
         const room = await this.fetchRoomByApi(webRid)
         if (room) {
+          // 明确未开播时直接返回 null，避免触发隐藏窗口并弹窗
+          if (room.status !== undefined && room.status !== 2) {
+            return null
+          }
           streamMap = room.streamMap
           liveNickname = room.nickname
           roomTitle = room.title
@@ -220,7 +233,7 @@ class DouyinLivePlatform extends LivePlatform {
       ffmpegCommandOutputOption: {
         '-headers': `User-Agent: ${douyinHelpers().DOUYIN_UA}\r\nReferer: https://live.douyin.com/`,
         '-i': streamUrl,
-        '-v': 'trace',
+        '-v': 'warning',
         '-c': 'copy',
         '-flvflags': 'add_keyframe_index'
       },

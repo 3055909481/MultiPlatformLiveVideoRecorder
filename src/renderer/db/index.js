@@ -173,6 +173,21 @@ console.log(recordHistory)
 console.log(settings)
 console.log(downloadRecord)
 
+function loadDbAsync (db) {
+  return new Promise((resolve, reject) => {
+    db.loadDatabase(err => {
+      if (err) {
+        reject(err)
+      } else {
+        if (db.persistence && typeof db.persistence.setAutocompactionInterval === 'function') {
+          db.persistence.setAutocompactionInterval(30 * 60 * 1000)
+        }
+        resolve()
+      }
+    })
+  })
+}
+
 export async function checkAndRebuild (dbs, onError, onStart, onFinished, onFinally) {
   const errorCallback = onError && typeof onError === 'function' ? onError : _ => {}
   var startFunReturn
@@ -181,7 +196,7 @@ export async function checkAndRebuild (dbs, onError, onStart, onFinished, onFina
     for (let db of Object.values(dbs)) {
       // 文件不存在时直接加载，NeDB 会创建空库
       if (!fs.existsSync(db.filename)) {
-        db.loadDatabase()
+        await loadDbAsync(db)
         continue
       }
       // 判断单个db文件是否超256MB
@@ -190,7 +205,7 @@ export async function checkAndRebuild (dbs, onError, onStart, onFinished, onFina
         rebuildList.push(db)
       } else {
         // 数据库文件正常则加载数据库
-        db.loadDatabase()
+        await loadDbAsync(db)
       }
     }
     if (rebuildList.length > 0) {
@@ -208,37 +223,53 @@ export async function checkAndRebuild (dbs, onError, onStart, onFinished, onFina
             input: fs.createReadStream(db.filename, {
               encoding: 'utf-8'
             }),
-            output: process.stdout,
             terminal: false
           })
           rl.on('line', line => {
             if (!line || line.trim().length === 0) {
               return
             }
-            const rec = JSON.parse(line)
-            if (rec['$$deleted']) {
-              // 已删除
-              delete recordMap[rec._id]
-              return
-            }
-            // 保留最后一条记录
-            recordMap[rec._id] = rec
-          })
-          rl.on('close', _ => {
             try {
-              fs.writeFileSync(rebFileName, Object.values(recordMap).map(item => JSON.stringify(item)).join('\n'))
+              const rec = JSON.parse(line)
+              if (rec['$$deleted']) {
+                // 已删除
+                delete recordMap[rec._id]
+                return
+              }
+              // 保留最后一条记录
+              recordMap[rec._id] = rec
+            } catch (parseErr) {
+              // 跳过损坏或被截断的行，避免整个数据库无法启动
+              console.warn('跳过损坏的数据库行:', db.filename, parseErr.message)
+            }
+          })
+          rl.on('error', reject)
+          rl.on('close', async () => {
+            try {
+              const lines = Object.values(recordMap).map(item => JSON.stringify(item))
+              fs.writeFileSync(rebFileName, lines.length > 0 ? lines.join('\n') + '\n' : '')
               // 当前文件备份
               fs.renameSync(db.filename, blockedDbFileName)
               // 重建的数据库文件替换
               fs.renameSync(rebFileName, db.filename)
-              // 重载
-              db.loadDatabase()
-              // 加载数据库成功，删除异常文件
-              fs.unlinkSync(blockedDbFileName)
+              // 重载（确认成功后再删除备份）
+              try {
+                await loadDbAsync(db)
+              } catch (loadErr) {
+                // 加载失败时回滚备份文件
+                if (fs.existsSync(blockedDbFileName)) {
+                  fs.renameSync(blockedDbFileName, db.filename)
+                }
+                throw loadErr
+              }
+              // 加载数据库成功，删除异常备份文件
+              if (fs.existsSync(blockedDbFileName)) {
+                fs.unlinkSync(blockedDbFileName)
+              }
+              resolve()
             } catch (e) {
               reject(e)
             }
-            resolve()
           })
         }))
       }

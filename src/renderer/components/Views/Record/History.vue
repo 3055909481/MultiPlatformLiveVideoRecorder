@@ -21,7 +21,7 @@
           ref="recordTable"
           show-header
           :data="tableData"
-          v-loading.="tableDataLoading"
+          v-loading="tableDataLoading"
           @cell-mouse-enter="onRowHoverEnter"
           @selection-change="handleSelectionChange"
           row-key="_id"
@@ -225,22 +225,29 @@ export default {
     async listRecordHistory () {
       this.tableDataLoading = true
       try {
-        // 保存当前vue对象
-        const that = this
         const dbQuery = {
-          recordId: this.record._id,
-          $or: [
+          recordId: this.record._id
+        }
+        const keyword = this.query.keyword ? String(this.query.keyword).trim() : ''
+        if (keyword) {
+          let keywordRegex
+          try {
+            keywordRegex = new RegExp(keyword)
+          } catch (regexErr) {
+            const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            keywordRegex = new RegExp(escaped)
+          }
+          dbQuery.$or = [
             {
               'file.name': {
-                $regex: this.query.keyword ? new RegExp(this.query.keyword) : /.*/
+                $regex: keywordRegex
               }
             },
             {
               $where: function () {
-                const regexp = new RegExp(that.query.keyword)
                 if (this.tags) {
                   for (let tag of this.tags) {
-                    if (regexp.test(tag)) {
+                    if (keywordRegex.test(tag)) {
                       return true
                     }
                   }
@@ -460,7 +467,15 @@ export default {
         cancelButtonText: '取消',
         type: 'warning'
       }).then(async _ => {
-        const ids = this.multipleSelection.map(item => item._id)
+        const removable = this.multipleSelection.filter(item => item.status !== 1)
+        if (removable.length === 0) {
+          this.$message.warning('正在录制的记录不能删除')
+          return
+        }
+        if (removable.length < this.multipleSelection.length) {
+          this.$message.warning('已跳过正在录制的记录')
+        }
+        const ids = removable.map(item => item._id)
         const deleteRecordHistoryList = await this.$dbs.recordHistory._find_({_id: {$in: ids}})
         this.$dbs.recordHistory._remove_({_id: {$in: ids}}, {multi: true}).then(async _ => {
           // 删除文件

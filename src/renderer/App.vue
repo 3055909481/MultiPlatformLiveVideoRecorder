@@ -7,6 +7,7 @@
 <script>
   import {remote} from 'electron'
   import ipcRendererUtil from '../helper/ipcRendererUtil'
+  import IpcChannel from '../helper/IpcChannel'
   import { checkAndRebuild } from './db'
   import manager from './manager'
 
@@ -78,6 +79,7 @@
         })
       },
       async showCloseTip (event, message) {
+        ipcRendererUtil.sendToMain(IpcChannel.stopAllTasksAck)
         if (this.isRebuildingDatabase) {
           this.$message.warning('重建数据库中，不能退出！！')
           return

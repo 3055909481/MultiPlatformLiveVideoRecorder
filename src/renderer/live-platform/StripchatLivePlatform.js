@@ -165,7 +165,7 @@ class StripchatLivePlatform extends LivePlatform {
       ffmpegCommandOutputOption: {
         '-headers': `User-Agent: ${this.cdnUserAgent}\r\nReferer: https://stripchat.com/`,
         '-i': streamUrl,
-        '-v': 'trace',
+        '-v': 'warning',
         '-c': 'copy'
       },
       title: (cam && cam.topic) || user.name,

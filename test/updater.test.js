@@ -68,3 +68,61 @@ test('从资产页解析 exe 下载链接', () => {
   assert.equal(result.assetName, 'MPLVR.Setup.1.3.0-fork.0.exe')
   assert.ok(result.downloadUrl.indexOf('https://github.com') === 0)
 })
+
+function stripQuotes (val) {
+  const trimmed = String(val || '').trim()
+  if ((trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+    return trimmed.slice(1, -1)
+  }
+  return trimmed
+}
+
+function parseLatestYml (ymlText) {
+  if (!ymlText || typeof ymlText !== 'string') return null
+  const versionMatch = /^version:\s*(.+)$/m.exec(ymlText)
+  if (!versionMatch) return null
+  const version = stripQuotes(versionMatch[1])
+  if (!version) return null
+
+  const pathMatch = /^path:\s*(.+)$/m.exec(ymlText)
+  const fileUrlMatch = /^\s*-\s*url:\s*(.+)$/m.exec(ymlText)
+  const rawPath = pathMatch ? stripQuotes(pathMatch[1]) : (fileUrlMatch ? stripQuotes(fileUrlMatch[1]) : '')
+
+  const shaMatch = /^\s*sha512:\s*(.+)$/m.exec(ymlText)
+  const sizeMatch = /^\s*size:\s*(\d+)\s*$/m.exec(ymlText)
+  const dateMatch = /^releaseDate:\s*(.+)$/m.exec(ymlText)
+
+  return {
+    version,
+    path: rawPath,
+    sha512: shaMatch ? stripQuotes(shaMatch[1]) : '',
+    size: sizeMatch ? Number(sizeMatch[1]) : 0,
+    releaseDate: dateMatch ? stripQuotes(dateMatch[1]) : ''
+  }
+}
+
+test('解析标准 latest.yml（含中文与空格文件名）', () => {
+  const yml = [
+    'version: 1.4.12-fork.0',
+    'files:',
+    "  - url: 'MPLVR 多平台聚合直播录制 Setup 1.4.12-fork.0.exe'",
+    '    sha512: abcDEF123==',
+    '    size: 89123456',
+    "path: 'MPLVR 多平台聚合直播录制 Setup 1.4.12-fork.0.exe'",
+    'sha512: abcDEF123==',
+    "releaseDate: '2026-12-20T01:00:00.000Z'"
+  ].join('\n')
+  const parsed = parseLatestYml(yml)
+  assert.equal(parsed.version, '1.4.12-fork.0')
+  assert.equal(parsed.path, 'MPLVR 多平台聚合直播录制 Setup 1.4.12-fork.0.exe')
+  assert.equal(parsed.sha512, 'abcDEF123==')
+  assert.equal(parsed.size, 89123456)
+  assert.equal(parsed.releaseDate, '2026-12-20T01:00:00.000Z')
+})
+
+test('latest.yml 空或无效输入返回 null', () => {
+  assert.equal(parseLatestYml(''), null)
+  assert.equal(parseLatestYml('foo: bar'), null)
+  assert.equal(parseLatestYml(null), null)
+})

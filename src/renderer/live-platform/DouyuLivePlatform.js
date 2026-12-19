@@ -98,7 +98,7 @@ class DouyuLivePlatform extends LivePlatform {
       ffmpegCommandOutputOption: {
         '-headers': `User-Agent: ${this.pcUserAgent}`,
         '-i': streamUrl,
-        '-v': 'trace',
+        '-v': 'warning',
         '-c': 'copy',
         '-flvflags': 'add_keyframe_index'
       },
@@ -148,7 +148,7 @@ class DouyuLivePlatform extends LivePlatform {
         ffmpegCommandOutputOption: {
           '-headers': `User-Agent: ${this.pcUserAgent}`,
           '-i': streamUrl,
-          '-v': 'trace',
+          '-v': 'warning',
           '-c': 'copy',
           '-flvflags': 'add_keyframe_index'
         },

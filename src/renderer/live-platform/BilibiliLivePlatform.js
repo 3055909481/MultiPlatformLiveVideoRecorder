@@ -36,7 +36,12 @@ class BilibiliLivePlatform extends LivePlatform {
     return new Promise(async (resolve, reject) => {
       let roomId = idOrUrl
       if (this.isUrl(idOrUrl)) {
-        roomId = new RegExp('https?://live.bilibili.com/(\\d+)').exec(idOrUrl)[1]
+        const match = new RegExp('https?://live.bilibili.com/(?:blanc/|h5/)?(\\d+)').exec(idOrUrl)
+        if (!match) {
+          reject(new Error('无法解析哔哩哔哩房间号'))
+          return
+        }
+        roomId = match[1]
       }
       try {
         const roomInitUrl = `https://api.live.bilibili.com/room/v1/Room/room_init?id=${roomId}`
@@ -83,6 +88,7 @@ class BilibiliLivePlatform extends LivePlatform {
         const realQuality = LivePlatform.getPreference('value', 'orderIndex', BilibiliLivePlatform.defaultConfig.qualities, usableQualityValues, preferenceQuality.value)
         if (!realQuality) {
           reject(new Error('无可用清晰度'))
+          return
         }
         const realChannel = preferenceChannel
         const streamUrl = await this.getStreamUrl(realRoomId, realQuality.value)
@@ -92,7 +98,7 @@ class BilibiliLivePlatform extends LivePlatform {
           ffmpegCommandOutputOption: {
             '-headers': `User-Agent: PostmanRuntime/7.28.4`,
             '-i': streamUrl,
-            '-v': 'trace',
+            '-v': 'warning',
             '-c': 'copy',
             '-flvflags': 'add_keyframe_index'
           },

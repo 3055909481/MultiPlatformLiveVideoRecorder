@@ -105,7 +105,7 @@ LivePlatform.migratePreference = (platform, saved, type) => {
 }
 
 LivePlatform.getPreference = (findKey, orderKey, findArray, filterArray, value) => {
-  findArray = findArray.sort((a, b) => {
+  findArray = findArray.slice().sort((a, b) => {
     // 根据orderKey的值降序, orderIndex越大越优
     return a[orderKey] > b[orderKey] ? -1 : 1
   })

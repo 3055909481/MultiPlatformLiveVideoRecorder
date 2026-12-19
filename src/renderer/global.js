@@ -1,7 +1,6 @@
 import ffmpeg from 'fluent-ffmpeg'
 import ffmpegStatic from 'ffmpeg-static'
 import fs from 'fs'
-import path from 'path'
 
 const Global = {
   init: () => {
@@ -34,16 +33,10 @@ const Global = {
     // 打包后二进制位于 app.asar.unpacked
     ffmpeg.setFfmpegPath(ffmpegPath.replace('app.asar', 'app.asar.unpacked'))
 
-    // 递归创建目录 同步方法
+    // 递归创建目录 同步方法（使用原生 recursive 避免不存在盘符时栈溢出）
     fs.mkdirsSync = function (dirname) {
-      if (fs.existsSync(dirname)) {
-        return true
-      } else {
-        if (this.mkdirsSync(path.dirname(dirname))) {
-          fs.mkdirSync(dirname)
-          return true
-        }
-      }
+      fs.mkdirSync(dirname, {recursive: true})
+      return true
     }
   }
 }

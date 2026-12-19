@@ -1,10 +1,10 @@
 function getStringMessage (message) {
   if (!message) {
     return ''
+  } else if (Array.isArray(message)) {
+    return message.join(',')
   } else if (message instanceof Object) {
     return message.toString()
-  } else if (message instanceof Array) {
-    return message.join(',')
   } else {
     return message
   }

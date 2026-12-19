@@ -40,7 +40,7 @@ class HuyaVideoDownloadAdapter extends VideoDownloadAdapter {
                 '-c': 'copy'
               }
             })
-            break
+            return
           }
         }
         reject(new Error('未匹配到对应清晰度！'))
@@ -93,9 +93,9 @@ class HuyaVideoDownloadAdapter extends VideoDownloadAdapter {
                 url: `https://v.huya.com${a.href}`
               })
             }
-            // 获取总页数
+            // 获取总页数（只有 1 页时可能没有分页器）
             const pageAs = document.querySelectorAll('.user-paginator a.paginator-page')
-            totalPages = Number(pageAs[pageAs.length - 1].innerText)
+            totalPages = pageAs.length > 0 ? (Number(pageAs[pageAs.length - 1].innerText) || 1) : 1
           } while (cPage < totalPages)
           resolve(videoDetailList)
         } else {

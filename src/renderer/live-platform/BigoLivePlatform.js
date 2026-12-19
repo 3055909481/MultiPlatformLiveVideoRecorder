@@ -34,7 +34,18 @@ class BigoLivePlatform extends LivePlatform {
   }
 
   async getUserInfo (idOrUrl) {
-    const roomId = extractRoomId(idOrUrl)
+    let target = idOrUrl
+    if (/https?:\/\/slink\.bigovideo\.tv\/.+/i.test(idOrUrl)) {
+      try {
+        const res = await HttpUtil.get(idOrUrl, this.pcHeaders)
+        if (res && res.request && res.request.responseURL) {
+          target = res.request.responseURL
+        }
+      } catch (e) {
+        // 忽略短链跳转异常，退回原始地址尝试解析
+      }
+    }
+    const roomId = extractRoomId(target)
     const data = await this.fetchRoom(roomId)
     const name = data.nick_name || data.clientBigoId || roomId
     return {
@@ -56,7 +67,7 @@ class BigoLivePlatform extends LivePlatform {
       ffmpegCommandOutputOption: {
         '-headers': `User-Agent: ${this.pcHeaders['User-Agent']}\r\nReferer: https://www.bigo.tv/`,
         '-i': streamUrl,
-        '-v': 'trace',
+        '-v': 'warning',
         '-c': 'copy'
       },
       title: data.roomTopic || user.name,

@@ -150,11 +150,18 @@ export default {
   name: 'Index',
   components: {CommonPage},
   created () {
-    // 每秒刷新一次，用于实时显示「已录制时长」
-    this._nowTimer = setInterval(() => { this.now = Date.now() }, 1000)
+    // 每秒刷新一次，仅在有录制中任务时更新，用于实时显示「已录制时长」
+    this._nowTimer = setInterval(() => {
+      if (this.tableData && this.tableData.some(row => row.status === 1)) {
+        this.now = Date.now()
+      }
+    }, 1000)
   },
   beforeDestroy () {
     if (this._nowTimer) clearInterval(this._nowTimer)
+    if (this.$manager && this.$manager.recordManager) {
+      this.$manager.recordManager.setStatusChangeListener(null)
+    }
   },
   mounted () {
     console.log(this.$manager)
@@ -319,7 +326,7 @@ export default {
         // 立即触发一次检查，不必等下一轮扫描
         if (enable) this.$manager.recordManager.checkAndStartRecord(record._id)
       }).catch(e => {
-        this.$message.error(`录制任务${record.user.name}: {enable ? '启用' : '禁用'}自动检查失败`)
+        this.$message.error(`录制任务${record.user.name}: ${enable ? '启用' : '禁用'}自动检查失败`)
         // 刷新表格行数据
         this.changeRecordRow(record, recordUpdated => {
           // 回退之前启用状态
@@ -464,14 +471,14 @@ export default {
           this.total = count
           console.log({a: 'after', b: this.tableData})
           this.$nextTick(() => {
-            for (let index = 0; index < this.tableData.length; index++) {
-              const doc = this.tableData[index]
+            for (const doc of this.tableData) {
               if (doc.status === 1) {
                 // 查询当前的录制历史线路、清晰度信息
                 this.$manager.recordManager.getRecordingQualityAndChannel(doc._id).then(info => {
-                  doc.qualityName = info.qualityName
-                  doc.channelName = info.channelName
-                  this.tableData.splice(index, 1, doc)
+                  this.changeRecordRow(doc, rowUpdated => {
+                    rowUpdated.qualityName = info.qualityName
+                    rowUpdated.channelName = info.channelName
+                  })
                 }).catch(e => {
                   console.log('查询录制历史线路等信息出错：' + e.message)
                 })
@@ -510,7 +517,8 @@ export default {
         type: 'warning'
       }).then(async () => {
         try {
-          await this.$manager.recordManager.stopAll()
+          this.$manager.recordManager.stopAll()
+          await this.$manager.recordManager.onAllRecordsStopped()
           const num = await this.$dbs.record._remove_({}, {multi: true})
           if (num) {
             this.$dbs.recordHistory._remove_({}, {multi: true}).then(_ => {
@@ -550,22 +558,6 @@ export default {
           break
         }
       }
-    },
-    async downloadVideo () {
-      // // debugger
-      // let ws = fs.createWriteStream('f:/live-Record-videos/en777-11-17.flv')
-      // let url = 'http://al.flv.huya.com/src/89025392-89025392-382361147153580032-178174240-10057-A-0-1.flv?wsSecret=9581c422cb58d6ef887b9a59533b015c&wsTime=61951726&u=0&seqid=16371607502680000&ctype=huya_tars&txyp=o%3Ac12%3B&fs=bgct&&sphdcdn=al_7-tx_3-js_3-ws_7-bd_2-hw_2&sphdDC=huya&sphd=264_*-265_*&ratio=0'
-      // request(url, {
-      //   headers: {
-      //     'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/95.0.4638.54 Safari/537.36'
-      //   }
-      // }).on('response', res => {
-      //   res.pipe(ws)
-      // }).on('error', e => {
-      //   ws.close()
-      // }).on('end', () => {
-      //   ws.close()
-      // })
     }
   }
 }
