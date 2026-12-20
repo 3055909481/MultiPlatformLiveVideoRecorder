@@ -427,7 +427,11 @@ export default {
       this.$manager.recordManager.checkAndStartRecord(record._id, {showMessage: true})
     },
     stopRecording (recordId) {
-      this.$message.info('已停止录制，视频处理中...')
+      if (this.$manager.recordManager.isStopping(recordId)) {
+        this.$message.warning('正在强制终止录制...')
+      } else {
+        this.$message.info('已停止录制，视频处理中...')
+      }
       this.$manager.recordManager.stopRecord(recordId)
     },
     async stopAllRecords () {

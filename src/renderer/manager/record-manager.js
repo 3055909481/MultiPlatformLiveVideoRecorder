@@ -33,6 +33,8 @@ const recordManager = new Vue({
       recordingStartTimeMap: {},
       // 用户主动停止或自动分片停止标记：{recordId: true}
       manualStopMap: {},
+      // 停止录制超时强杀定时器：{recordId: timerId}
+      stopForceTimers: {},
       // 最近一次异常/退避信息（供 UI 展示）：{recordId: {message, retryAt, updatedAt}}
       lastErrorMap: {},
       // 录制异常中断的退避信息：{recordId: {failures, lastFailTime}}
@@ -71,6 +73,9 @@ const recordManager = new Vue({
     },
     getTaskRetryInfo (recordId) {
       return this.lastErrorMap[recordId] || null
+    },
+    isStopping (recordId) {
+      return !!this.manualStopMap[recordId]
     },
     async init () {
       log.info('初始化录制管理')
@@ -735,14 +740,46 @@ const recordManager = new Vue({
               delete this.manualStopMap[recordId]
               this.recordingStartTimeMap[record._id] = Date.now()
               command.run()
-              this.stopCallbackMap[record._id] = () => {
+              let stopRequested = false
+              const forceKillFfmpeg = () => {
+                try {
+                  const proc = command.ffmpegProc
+                  if (proc && proc.exitCode === null && !proc.killed) {
+                    console.log('强制终止 ffmpeg 进程:', record._id)
+                    command.kill('SIGKILL')
+                  }
+                } catch (killErr) {
+                  console.log('强制终止 ffmpeg 失败:', killErr.message)
+                }
+              }
+              this.stopCallbackMap[record._id] = (force) => {
+                if (stopRequested || force) {
+                  if (this.stopForceTimers[record._id]) {
+                    clearTimeout(this.stopForceTimers[record._id])
+                    delete this.stopForceTimers[record._id]
+                  }
+                  forceKillFfmpeg()
+                  return
+                }
+                stopRequested = true
+                let wroteQuit = false
                 try {
                   if (command.ffmpegProc && command.ffmpegProc.stdin && command.ffmpegProc.stdin.writable) {
-                    command.ffmpegProc.stdin.write('q')
+                    command.ffmpegProc.stdin.write('q\n')
+                    wroteQuit = true
                   }
                 } catch (writeErr) {
                   console.log('停止 ffmpeg 写入失败:', writeErr.message)
                 }
+                if (!wroteQuit) {
+                  forceKillFfmpeg()
+                  return
+                }
+                // 8秒内未能优雅退出（例如阻塞在 HTTP I/O 或 HLS 重连中），自动强杀兜底
+                this.stopForceTimers[record._id] = setTimeout(() => {
+                  delete this.stopForceTimers[record._id]
+                  forceKillFfmpeg()
+                }, 8000)
               }
               if (record.settings.autoFragment) {
                 // 启动分片
@@ -1041,16 +1078,19 @@ const recordManager = new Vue({
       })
     },
     removeStopCallback (recordId) {
+      if (this.stopForceTimers[recordId]) {
+        clearTimeout(this.stopForceTimers[recordId])
+        delete this.stopForceTimers[recordId]
+      }
       delete this.stopCallbackMap[recordId]
       delete this.recordingStartTimeMap[recordId]
       delete this.manualStopMap[recordId]
     },
-    stopRecord (recordId) {
+    stopRecord (recordId, force) {
       const stopCallback = this.stopCallbackMap[recordId]
       if (stopCallback) {
         this.manualStopMap[recordId] = true
-        stopCallback()
-        delete this.stopCallbackMap[recordId]
+        stopCallback(force)
       }
     },
     stopAll () {
