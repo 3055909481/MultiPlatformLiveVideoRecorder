@@ -126,6 +126,14 @@ function buildUpdateResult (currentVersion, latestVersion, extras) {
   }
 }
 
+async function fetchExeAssetFromExpandedPage (tag) {
+  const assetsResponse = await axios.get(`${REPO_BASE}/releases/expanded_assets/${encodeURIComponent(tag)}`, {
+    headers: {'User-Agent': 'Mozilla/5.0'},
+    timeout: 15000
+  })
+  return parseAssetLink(assetsResponse.data)
+}
+
 /**
  * 策略 1（优先）：通过 latest.yml 获取最新版本号、安装包地址、文件大小和 SHA512。
  * 该地址走 releases/latest/download 重定向，不受 GitHub API 匿名限流影响。
@@ -152,6 +160,15 @@ async function checkViaLatestYml (currentVersion) {
     const decodedName = safeDecodeURIComponent(yml.path)
     assetName = decodedName
     downloadUrl = `${REPO_BASE}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(decodedName)}`
+  }
+  try {
+    const parsed = await fetchExeAssetFromExpandedPage(tag)
+    if (parsed && parsed.downloadUrl) {
+      downloadUrl = parsed.downloadUrl
+      assetName = parsed.assetName
+    }
+  } catch (e) {
+    // 资产页获取失败时保留 latest.yml 解析出的默认地址
   }
   return buildUpdateResult(currentVersion, tag, {
     releaseName: tag,
@@ -206,11 +223,7 @@ async function checkViaHtmlPage (currentVersion) {
   let downloadUrl = ''
   let assetName = ''
   try {
-    const assetsResponse = await axios.get(`${REPO_BASE}/releases/expanded_assets/${encodeURIComponent(remoteVersion)}`, {
-      headers: {'User-Agent': 'Mozilla/5.0'},
-      timeout: 15000
-    })
-    const parsed = parseAssetLink(assetsResponse.data)
+    const parsed = await fetchExeAssetFromExpandedPage(remoteVersion)
     downloadUrl = parsed.downloadUrl
     assetName = parsed.assetName
   } catch (e) {
@@ -419,6 +432,9 @@ async function downloadUpdate (downloadUrl, assetName, expectedSha512) {
     try { if (fs.existsSync(tempTarget)) fs.unlinkSync(tempTarget) } catch (e2) {}
     if (state.canceled || axios.isCancel(e)) {
       throw new Error('下载已取消')
+    }
+    if (e && e.response && e.response.status === 404) {
+      throw new Error('安装包文件不存在（HTTP 404），请点击“查看发布页”手动下载')
     }
     throw e
   } finally {
