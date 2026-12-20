@@ -360,11 +360,31 @@ function getTrayImageFileName () {
   }
 }
 
+function isTransientNetworkError (err) {
+  if (!err) return false
+  const code = err.code || ''
+  if (['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'EPIPE', 'ERR_SOCKET_CLOSED', 'ECONNABORTED'].includes(code)) {
+    return true
+  }
+  return /timeout|socket hang up|ECONNRESET/i.test(err.message || '')
+}
+
 /**
- * 手动跟随重定向，确保每一跳都经过目标地址校验，避免公网地址跳转到内网
+ * 手动跟随重定向，确保每一跳都经过目标地址校验，避免公网地址跳转到内网；
+ * 对幂等的 GET 请求在遇到瞬时网络错误时自动重试 1 次。
  */
-async function requestSafe (config, redirectsLeft = 3) {
-  const res = await axios.request({...config, maxRedirects: 0, validateStatus: () => true})
+async function requestSafe (config, redirectsLeft = 3, networkRetriesLeft = 1) {
+  let res
+  try {
+    res = await axios.request({...config, maxRedirects: 0, validateStatus: () => true})
+  } catch (err) {
+    const method = String(config.method || 'get').toLowerCase()
+    if (method === 'get' && networkRetriesLeft > 0 && isTransientNetworkError(err)) {
+      await new Promise(resolve => setTimeout(resolve, 500))
+      return requestSafe(config, redirectsLeft, networkRetriesLeft - 1)
+    }
+    throw err
+  }
   const status = res.status
   const location = res.headers && res.headers.location
   if (location && [301, 302, 303, 307, 308].includes(status)) {
@@ -377,7 +397,7 @@ async function requestSafe (config, redirectsLeft = 3) {
       url: nextUrl,
       method: switchToGet ? 'get' : config.method,
       data: switchToGet ? undefined : config.data
-    }, redirectsLeft - 1)
+    }, redirectsLeft - 1, networkRetriesLeft)
   }
   return res
 }

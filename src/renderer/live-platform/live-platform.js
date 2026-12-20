@@ -36,7 +36,8 @@ class LivePlatform {
 LivePlatform.supportVideoOutPutFormats = {
   'flv': {},
   'mp4': {
-    '-f': 'mp4'
+    '-f': 'mp4',
+    '-movflags': '+frag_keyframe+empty_moov+default_base_moof'
   },
   'mov': {
     '-f': 'mov'

@@ -31,6 +31,10 @@ const recordManager = new Vue({
       checkingMap: {},
       // 当前活跃录制的实际开始时间戳（毫秒）：{recordId: timestamp}
       recordingStartTimeMap: {},
+      // 用户主动停止或自动分片停止标记：{recordId: true}
+      manualStopMap: {},
+      // 最近一次异常/退避信息（供 UI 展示）：{recordId: {message, retryAt, updatedAt}}
+      lastErrorMap: {},
       // 录制异常中断的退避信息：{recordId: {failures, lastFailTime}}
       reconnectBackoff: {},
       // 续录状态：{recordId: {targetPath, tempPath}}
@@ -64,6 +68,9 @@ const recordManager = new Vue({
     },
     getRecordingStartTime (recordId) {
       return this.recordingStartTimeMap[recordId] || null
+    },
+    getTaskRetryInfo (recordId) {
+      return this.lastErrorMap[recordId] || null
     },
     async init () {
       log.info('初始化录制管理')
@@ -153,8 +160,33 @@ const recordManager = new Vue({
         const stuck = await this.$dbs.recordHistory._find_({status: this.recordHistoryStatus.recording})
         if (!stuck || stuck.length === 0) return
         let recovered = 0
+        const checkedDirs = {}
+        const staleThresholdMs = 5 * 60 * 1000
+        const now = Date.now()
         for (const h of stuck) {
           const p = h.file && h.file.absolutePath
+          if (p) {
+            const dir = path.dirname(p)
+            if (!checkedDirs[dir]) {
+              checkedDirs[dir] = true
+              try {
+                if (fs.existsSync(dir)) {
+                  const entries = fs.readdirSync(dir)
+                  for (const entry of entries) {
+                    if (/\.concat\.txt$/i.test(entry) || /\.merged\.[^.]+$/i.test(entry)) {
+                      const tempFile = path.join(dir, entry)
+                      try {
+                        const stat = fs.statSync(tempFile)
+                        if (now - stat.mtimeMs > staleThresholdMs) {
+                          fs.unlinkSync(tempFile)
+                        }
+                      } catch (e2) {}
+                    }
+                  }
+                }
+              } catch (e2) {}
+            }
+          }
           let ok = false
           let mtime = null
           try {
@@ -459,8 +491,8 @@ const recordManager = new Vue({
             let actualOutputPath = outFilePath
             let resumeTarget = null
 
-            // 判断是否可以续录到上次未达分片时长的文件
-            const resumable = await this.findResumableFile(recordId, record.settings, outFilePath)
+            // 判断是否可以续录到上次未达分片时长的文件（同时校验格式与清晰度一致性）
+            const resumable = await this.findResumableFile(recordId, record.settings, outFilePath, result.quality)
             if (resumable) {
               resumeTarget = resumable.path
               // 续录模式：本次先录到临时文件，结束后合并回目标文件。
@@ -537,9 +569,18 @@ const recordManager = new Vue({
             let lastSelfCheckTime = null
             // 调用ffmpeg录制
             const command = ffmpeg()
-            // 设置全局默认参数
-            // IO 超时时间，单位微秒。增大到 60 秒以减少网络波动导致的误杀。
+            // 设置全局默认输入参数（必须在 -i 之前生效）：
+            // IO 超时 60 秒 + HTTP/HLS 自动重连，在 FFmpeg 内部吸收轻微网络抖动，减少断流碎片化
             command.outputOptions('-rw_timeout', 60000000)
+            command.outputOptions('-reconnect', '1')
+            command.outputOptions('-reconnect_streamed', '1')
+            command.outputOptions('-reconnect_on_network_error', '1')
+            command.outputOptions('-reconnect_on_http_error', '429,500,502,503,504')
+            command.outputOptions('-reconnect_delay_max', '5')
+            const isHlsStream = result.streamUrl && (/\.m3u8(\?|$)/i.test(result.streamUrl) || result.streamUrl.indexOf('/gateway/stripchat/m3u8') > -1)
+            if (isHlsStream) {
+              command.outputOptions('-reconnect_at_eof', '1')
+            }
             // 根据不同平台设置不同输出操作
             Platform.setFFmpegOutputOptions(command, result.ffmpegCommandOutputOption)
             // 追加视频输出格式参数FFmpegOutputOptions
@@ -547,34 +588,49 @@ const recordManager = new Vue({
             const recordStartTime = Date.now()
             command.output(actualOutputPath)
               .on('error', async (e) => {
-                // 续录模式下录制失败：删除临时文件，目标文件保持原样；
-                // 复用的那条记录要恢复成 success + 原结束时间，否则下次找不到它续录。
+                const isManualStop = !!this.manualStopMap[recordId]
+                const duration = Date.now() - recordStartTime
                 const rState = this.resumeState[recordId]
-                let resumeFailedRevert = false
+                let resumeHandled = false
                 if (rState) {
-                  try { if (fs.existsSync(rState.tempPath)) fs.unlinkSync(rState.tempPath) } catch (e2) {}
-                  await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
-                    $set: {
-                      status: this.recordHistoryStatus.success,
-                      stopRecordTime: rState.prevStopTime || new Date(),
-                      errorMessage: null
-                    }
-                  }, {}).catch(() => {})
-                  resumeFailedRevert = true
+                  // 续录模式下发生网络错误：保留有效临时文件并尝试合并/独立保存，避免丢失已录制内容
+                  try {
+                    await this.finalizeResumedRecording(recordId, recordHistoryDoc, rState, recordStartTime, result)
+                  } catch (e2) {
+                    console.log('续录异常收尾失败:', e2)
+                  }
+                  resumeHandled = true
                   delete this.resumeState[recordId]
                 }
-                // 计算退避时间：短时间就中断视为网络异常，连续异常时逐步拉长重连间隔，
-                // 避免"中断->立刻重录"风暴产生大量几秒的无效片段。
-                const duration = Date.now() - recordStartTime
-                const backoff = this.computeReconnectBackoff(recordId, duration)
-                console.log({m: 'ffmpeg error!!!', e, durationMs: duration, backoffMs: backoff})
 
-                // 重置状态时把 lastCheckTime 推迟，扫描循环在退避期内不会重录
-                const retryAt = new Date(Date.now() + backoff - (Number(record.settings.checkWindow) || 10) * 1000)
+                // 主动/分片停止不触发退避；非主动中断走指数退避防止重连风暴
+                let retryAt = new Date()
+                let backoff = 0
+                if (isManualStop) {
+                  delete this.reconnectBackoff[recordId]
+                  delete this.lastErrorMap[recordId]
+                } else {
+                  backoff = this.computeReconnectBackoff(recordId, duration)
+                  retryAt = new Date(Date.now() + backoff - (Number(record.settings.checkWindow) || 10) * 1000)
+                  this.lastErrorMap[recordId] = {
+                    message: (e && e.message) || '录制异常中断',
+                    retryAt: Date.now() + backoff,
+                    updatedAt: Date.now()
+                  }
+                }
+                console.log({m: 'ffmpeg error!!!', e, durationMs: duration, backoffMs: backoff, isManualStop})
+
                 await this.$dbs.record._update_({_id: recordId}, {$set: {status: this.recordStatus.waitToCheck, lastCheckTime: retryAt}}, {})
                   .then(async _ => {
-                    if (!resumeFailedRevert) {
-                      await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {$set: {status: this.recordHistoryStatus.failed, stopRecordTime: new Date(), errorMessage: e.message}}, {})
+                    if (!resumeHandled) {
+                      const nextStatus = isManualStop ? this.recordHistoryStatus.success : this.recordHistoryStatus.failed
+                      await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
+                        $set: {
+                          status: nextStatus,
+                          stopRecordTime: new Date(),
+                          errorMessage: isManualStop ? null : ((e && e.message) || '录制异常中断')
+                        }
+                      }, {})
                     }
                     this.handlerListener().error(options, record, e)
                     this.removeStopCallback(recordId)
@@ -584,40 +640,41 @@ const recordManager = new Vue({
                   })
               })
               .on('end', async () => {
-                // 正常结束，清除该任务的异常中断退避计数
-                delete this.reconnectBackoff[recordId]
-                // 续录模式：把临时文件合并回目标文件
+                const isManualStop = !!this.manualStopMap[recordId]
+                const duration = Date.now() - recordStartTime
+                // 续录模式：把有效临时文件合并回目标文件，或降级为独立历史记录
                 const rState = this.resumeState[recordId]
-                let merged = false
+                let resumeHandled = false
                 if (rState) {
                   try {
-                    const mergeResult = await this.mergeResumedFile(rState.targetPath, rState.tempPath)
-                    merged = mergeResult.ok
-                    if (merged) {
-                      // 合并成功：复用的是同一条记录，恢复为 success 并更新结束时间
-                      await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
-                        $set: {status: this.recordHistoryStatus.success, stopRecordTime: new Date()}
-                      }, {})
-                      console.log(`续录合并完成: ${rState.targetPath}`)
-                    } else if (mergeResult.standalonePath && fs.existsSync(mergeResult.standalonePath)) {
-                      // 合并失败但本次内容已另存：让这条记录指向真实文件，保证记录与实际一致
-                      await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
-                        $set: {
-                          'file.absolutePath': mergeResult.standalonePath,
-                          'file.name': path.basename(mergeResult.standalonePath)
-                        }
-                      }, {})
-                      console.log(`续录合并失败，记录改指向独立文件: ${mergeResult.standalonePath}`)
-                    }
+                    await this.finalizeResumedRecording(recordId, recordHistoryDoc, rState, recordStartTime, result)
                   } catch (e) {
                     console.log('续录合并异常:', e)
                   }
+                  resumeHandled = true
                   delete this.resumeState[recordId]
                 }
+
+                // 非主动的短时 EOF（如 CDN 闪断/TCP FIN）同样走退避，避免秒断秒重连风暴
+                const isShortUnexpectedEof = !isManualStop && duration < 2 * 60 * 1000
+                let retryAt = new Date()
+                if (isShortUnexpectedEof) {
+                  const backoff = this.computeReconnectBackoff(recordId, duration)
+                  retryAt = new Date(Date.now() + backoff - (Number(record.settings.checkWindow) || 10) * 1000)
+                  this.lastErrorMap[recordId] = {
+                    message: '直播流短时断开，等待退避重试',
+                    retryAt: Date.now() + backoff,
+                    updatedAt: Date.now()
+                  }
+                } else {
+                  delete this.reconnectBackoff[recordId]
+                  delete this.lastErrorMap[recordId]
+                }
+
                 // 录制结束，重置record状态，recordHistory标记成功
-                await this.$dbs.record._update_({_id: recordId}, {$set: {status: this.recordStatus.waitToCheck, lastCheckTime: new Date(), 'user.roomId': (result.roomId ? result.roomId : record.user.roomId)}}, {})
+                await this.$dbs.record._update_({_id: recordId}, {$set: {status: this.recordStatus.waitToCheck, lastCheckTime: retryAt, 'user.roomId': (result.roomId ? result.roomId : record.user.roomId)}}, {})
                   .then(async _ => {
-                    if (!merged) {
+                    if (!resumeHandled) {
                       await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {$set: {status: this.recordHistoryStatus.success, stopRecordTime: new Date()}}, {})
                     }
                     this.handlerListener().end(options, record)
@@ -637,6 +694,8 @@ const recordManager = new Vue({
                 }
               })
             await this.$dbs.record._update_({_id: recordId}, {$set: {status: this.recordStatus.recording}}, {}).then(_ => {
+              delete this.lastErrorMap[recordId]
+              delete this.manualStopMap[recordId]
               this.recordingStartTimeMap[record._id] = Date.now()
               command.run()
               this.stopCallbackMap[record._id] = () => {
@@ -662,6 +721,17 @@ const recordManager = new Vue({
           }
         }).catch(e => {
           releaseCheckLock()
+          // 后台自动检查失败（断网/403/429等）时做短退避，避免高频打接口加剧风控
+          if (!options || !options.showMessage) {
+            const backoff = this.computeReconnectBackoff(recordId, 0)
+            const retryAt = new Date(Date.now() + backoff - (Number(record.settings.checkWindow) || 10) * 1000)
+            this.lastErrorMap[recordId] = {
+              message: (e && e.message) || '开播检查失败',
+              retryAt: Date.now() + backoff,
+              updatedAt: Date.now()
+            }
+            this.$dbs.record._update_({_id: recordId}, {$set: {lastCheckTime: retryAt}}, {}).catch(() => {})
+          }
           this.handlerListener().error(options, record, e)
         })
       } catch (e) {
@@ -695,12 +765,74 @@ const recordManager = new Vue({
       }
     },
     /**
-     * 查找可续录的上次录制文件。
-     * 条件：同一录制任务、状态成功、文件存在、格式支持concat、
-     *       上次时长未达分片时长、两次开始时间间隔在配置阈值内。
-     * @return {Promise<string|null>} 可续接的文件绝对路径
+     * 统一处理续录收尾（同时服务于 end 与 error）：
+     * - 临时文件无效（<1KB）：删除临时文件，恢复旧记录为 success + 原结束时间；
+     * - 合并成功：更新旧记录为 success + 新结束时间；
+     * - 合并失败但另存为独立文件：恢复旧记录（避免旧视频从历史中消失），并为新文件新建历史记录。
      */
-    async findResumableFile (recordId, settings, outFilePath) {
+    async finalizeResumedRecording (recordId, recordHistoryDoc, rState, recordStartTime, result) {
+      const revertOldHistory = () => this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
+        $set: {
+          status: this.recordHistoryStatus.success,
+          stopRecordTime: rState.prevStopTime || new Date(),
+          errorMessage: null
+        }
+      }, {}).catch(() => {})
+
+      let tempValid = false
+      try {
+        tempValid = fs.existsSync(rState.tempPath) && fs.statSync(rState.tempPath).size >= 1024
+      } catch (e) {
+        tempValid = false
+      }
+      if (!tempValid) {
+        try { if (fs.existsSync(rState.tempPath)) fs.unlinkSync(rState.tempPath) } catch (e2) {}
+        await revertOldHistory()
+        return {merged: false, reverted: true}
+      }
+
+      const mergeResult = await this.mergeResumedFile(rState.targetPath, rState.tempPath)
+      if (mergeResult.ok) {
+        await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
+          $set: {
+            status: this.recordHistoryStatus.success,
+            stopRecordTime: new Date(),
+            errorMessage: null
+          }
+        }, {})
+        console.log(`续录合并完成: ${rState.targetPath}`)
+        return {merged: true, reverted: false}
+      }
+
+      await revertOldHistory()
+      if (mergeResult.standalonePath && fs.existsSync(mergeResult.standalonePath)) {
+        const format = path.extname(mergeResult.standalonePath).replace(/^\./, '')
+        await this.$dbs.recordHistory._insert_({
+          recordId,
+          file: {
+            name: path.basename(mergeResult.standalonePath),
+            format,
+            absolutePath: mergeResult.standalonePath
+          },
+          status: this.recordHistoryStatus.success,
+          quality: result.quality,
+          channel: result.channel,
+          title: result.title,
+          startRecordTime: new Date(recordStartTime),
+          stopRecordTime: new Date(),
+          errorMessage: null
+        }).catch(() => {})
+        console.log(`续录合并失败，已保留旧记录并新建独立文件记录: ${mergeResult.standalonePath}`)
+        return {merged: false, reverted: true, standaloneCreated: true}
+      }
+      return {merged: false, reverted: true}
+    },
+    /**
+     * 查找可续录的上次录制文件。
+     * 条件：同一录制任务、状态为成功或异常中断（文件完好）、格式与清晰度一致、
+     *       文件存在且支持 concat、上次时长未达分片时长、间隔在配置阈值内。
+     */
+    async findResumableFile (recordId, settings, outFilePath, quality) {
       try {
         // 仅 FLV/MP4/MKV/TS 支持 ffmpeg concat -c copy
         const ext = path.extname(outFilePath).toLowerCase()
@@ -710,7 +842,10 @@ const recordManager = new Vue({
         const fragmentSeconds = Number(settings.fragmentLength) || 1800
         const now = Date.now()
 
-        const histories = await this.$dbs.recordHistory._find_({recordId, status: this.recordHistoryStatus.success})
+        const histories = await this.$dbs.recordHistory._find_({
+          recordId,
+          status: {$in: [this.recordHistoryStatus.success, this.recordHistoryStatus.failed]}
+        })
         if (!histories || histories.length === 0) return null
         // 取结束时间最近的一条（上次录完的文件）
         const endOf = r => r.stopRecordTime ? new Date(r.stopRecordTime).getTime() : 0
@@ -719,10 +854,15 @@ const recordManager = new Vue({
         const startMs = last.startRecordTime ? new Date(last.startRecordTime).getTime() : 0
         const stopMs = endOf(last)
         // 关键：间隔按上次的【结束时间】算，而不是开始时间。
-        // 否则一段录了很久的文件，即使刚停几秒就重开，也会因 start 太早被判定超时而不续录。
         if (!stopMs || (now - stopMs) > maxGapMs) return null
         const absPath = last.file && last.file.absolutePath
         if (!absPath || !fs.existsSync(absPath) || absPath === outFilePath) return null
+        // 校验输出格式一致性
+        if (last.file && last.file.format && last.file.format !== settings.fileFormat) return null
+        // 校验清晰度一致性（避免跨清晰度 concat -c copy 导致花屏或合并失败）
+        if (quality && quality.code && last.quality && last.quality.code && last.quality.code !== quality.code) {
+          return null
+        }
 
         // 上次文件时长 = stop - start；未达分片时长才续录
         const durationSec = stopMs && startMs ? (stopMs - startMs) / 1000 : 0
@@ -734,6 +874,24 @@ const recordManager = new Vue({
         console.log('查找续录文件出错:', e)
         return null
       }
+    },
+
+    fallbackToStandalone (tempPath, mergedPath, listPath) {
+      try { if (mergedPath && fs.existsSync(mergedPath)) fs.unlinkSync(mergedPath) } catch (e2) {}
+      try { if (listPath && fs.existsSync(listPath)) fs.unlinkSync(listPath) } catch (e2) {}
+      let standalonePath = null
+      try {
+        const ext = path.extname(tempPath)
+        standalonePath = tempPath.slice(0, -ext.length - '.resuming'.length) + ext
+        // 若同名已存在，加时间戳避免覆盖
+        if (fs.existsSync(standalonePath)) {
+          standalonePath = tempPath.slice(0, -ext.length - '.resuming'.length) + '_' + Date.now() + ext
+        }
+        if (fs.existsSync(tempPath)) fs.renameSync(tempPath, standalonePath)
+      } catch (e2) {
+        standalonePath = null
+      }
+      return standalonePath
     },
 
     /**
@@ -763,19 +921,7 @@ const recordManager = new Vue({
             try {
               if (!fs.existsSync(mergedPath) || fs.statSync(mergedPath).size === 0) {
                 // 合并产物为空，降级为保留本次临时文件作为独立文件，避免静默丢失
-                if (fs.existsSync(mergedPath)) fs.unlinkSync(mergedPath)
-                if (fs.existsSync(listPath)) fs.unlinkSync(listPath)
-                let standalonePath = null
-                try {
-                  const ext2 = path.extname(tempPath)
-                  standalonePath = tempPath.slice(0, -ext2.length - '.resuming'.length) + ext2
-                  if (fs.existsSync(standalonePath)) {
-                    standalonePath = tempPath.slice(0, -ext2.length - '.resuming'.length) + '_' + Date.now() + ext2
-                  }
-                  if (fs.existsSync(tempPath)) fs.renameSync(tempPath, standalonePath)
-                } catch (e2) {
-                  standalonePath = null
-                }
+                const standalonePath = this.fallbackToStandalone(tempPath, mergedPath, listPath)
                 resolve({ok: false, standalonePath})
                 return
               }
@@ -785,6 +931,12 @@ const recordManager = new Vue({
                 if (renameErr && renameErr.code === 'EXDEV') {
                   fs.copyFileSync(mergedPath, targetPath)
                   fs.unlinkSync(mergedPath)
+                } else if (renameErr && ['EPERM', 'EBUSY', 'EACCES'].includes(renameErr.code)) {
+                  // 目标文件正被播放器或系统占用时安全降级为独立文件，不残留垃圾临时文件
+                  const standalonePath = this.fallbackToStandalone(tempPath, mergedPath, listPath)
+                  console.log('目标文件被占用，本次内容另存为独立文件:', standalonePath, renameErr.code)
+                  resolve({ok: false, standalonePath})
+                  return
                 } else {
                   throw renameErr
                 }
@@ -793,26 +945,14 @@ const recordManager = new Vue({
               if (fs.existsSync(listPath)) fs.unlinkSync(listPath)
               resolve({ok: true})
             } catch (e) {
-              reject(e)
+              const standalonePath = this.fallbackToStandalone(tempPath, mergedPath, listPath)
+              resolve({ok: false, standalonePath})
             }
           })
           .on('error', e => {
             // 合并失败：不能丢掉本次录制内容。把临时文件改名成独立文件返回，
-            // 由调用方让本次历史记录指向它（安全降级为两段文件，而非丢失内容）。
-            try { if (fs.existsSync(mergedPath)) fs.unlinkSync(mergedPath) } catch (e2) {}
-            try { if (fs.existsSync(listPath)) fs.unlinkSync(listPath) } catch (e2) {}
-            let standalonePath = null
-            try {
-              const ext = path.extname(tempPath)
-              standalonePath = tempPath.slice(0, -ext.length - '.resuming'.length) + ext
-              // 若同名已存在，加时间戳避免覆盖
-              if (fs.existsSync(standalonePath)) {
-                standalonePath = tempPath.slice(0, -ext.length - '.resuming'.length) + '_' + Date.now() + ext
-              }
-              if (fs.existsSync(tempPath)) fs.renameSync(tempPath, standalonePath)
-            } catch (e2) {
-              standalonePath = null
-            }
+            // 由调用方保留旧记录并为新文件新建历史记录。
+            const standalonePath = this.fallbackToStandalone(tempPath, mergedPath, listPath)
             console.log('续录合并失败，本次内容另存为独立文件:', standalonePath, e.message)
             resolve({ok: false, standalonePath})
           })
@@ -860,10 +1000,12 @@ const recordManager = new Vue({
     removeStopCallback (recordId) {
       delete this.stopCallbackMap[recordId]
       delete this.recordingStartTimeMap[recordId]
+      delete this.manualStopMap[recordId]
     },
     stopRecord (recordId) {
       const stopCallback = this.stopCallbackMap[recordId]
       if (stopCallback) {
+        this.manualStopMap[recordId] = true
         stopCallback()
         delete this.stopCallbackMap[recordId]
       }

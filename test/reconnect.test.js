@@ -55,3 +55,46 @@ test('间隔很久后重新中断会重置计数', () => {
   computeReconnectBackoff(state, 'r4', 1000, now)
   assert.equal(state.r4.failures, 1) // 重置后重新计为1
 })
+
+function handleEndBackoff (state, recordId, durationMs, isManualStop, now) {
+  const isShortUnexpectedEof = !isManualStop && durationMs < 2 * 60 * 1000
+  if (isShortUnexpectedEof) {
+    return computeReconnectBackoff(state, recordId, durationMs, now)
+  }
+  delete state[recordId]
+  return 0
+}
+
+function canResumeCandidate (candidate, targetFormat, targetQualityCode, minSize = 1024) {
+  if (!candidate) return false
+  if (candidate.status !== 2 && candidate.status !== -1) return false
+  if (candidate.size < minSize) return false
+  if (candidate.format && candidate.format !== targetFormat) return false
+  if (targetQualityCode && candidate.qualityCode && candidate.qualityCode !== targetQualityCode) return false
+  return true
+}
+
+test('非主动短时 EOF 同样触发退避', () => {
+  const state = {}
+  const b1 = handleEndBackoff(state, 'r5', 5000, false, 1000000)
+  const b2 = handleEndBackoff(state, 'r5', 5000, false, 1040000)
+  assert.equal(b1, 30000)
+  assert.equal(b2, 60000)
+})
+
+test('主动停止短时录制不退避并清除计数', () => {
+  const state = {}
+  handleEndBackoff(state, 'r6', 5000, false, 1000000)
+  assert.equal(state.r6.failures, 1)
+  const b = handleEndBackoff(state, 'r6', 3000, true, 1010000)
+  assert.equal(b, 0)
+  assert.equal(state.r6, undefined)
+})
+
+test('续录候选匹配允许异常中断但拒绝格式或画质不一致', () => {
+  assert.equal(canResumeCandidate({status: -1, size: 4096, format: 'flv', qualityCode: 'LG'}, 'flv', 'LG'), true)
+  assert.equal(canResumeCandidate({status: 2, size: 4096, format: 'flv', qualityCode: 'LG'}, 'flv', 'LG'), true)
+  assert.equal(canResumeCandidate({status: -1, size: 512, format: 'flv', qualityCode: 'LG'}, 'flv', 'LG'), false)
+  assert.equal(canResumeCandidate({status: 2, size: 4096, format: 'mp4', qualityCode: 'LG'}, 'flv', 'LG'), false)
+  assert.equal(canResumeCandidate({status: 2, size: 4096, format: 'flv', qualityCode: 'GQ'}, 'flv', 'LG'), false)
+})

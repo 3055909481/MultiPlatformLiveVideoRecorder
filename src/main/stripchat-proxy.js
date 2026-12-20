@@ -210,15 +210,30 @@ function registerStripchatRoutes (server) {
       return
     }
     try {
-      // 上游偶发 403/5xx 时限流重试，避免直接断流（最多3次）
+      // 上游偶发 403/5xx 或网络抖动（超时/断连）时限流重试，避免直接断流（最多3次）
       let upstream = null
       let lastStatus = 0
+      let lastErr = null
       for (let attempt = 0; attempt < 3; attempt++) {
-        upstream = await fetchDoppioSafe(target, 5)
-        lastStatus = upstream.status
-        if (upstream.status === 200) break
-        logLine(`上游返回 ${upstream.status}，第 ${attempt + 1} 次重试: ${target.slice(0, 80)}`)
-        await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)))
+        try {
+          upstream = await fetchDoppioSafe(target, 5)
+          lastStatus = upstream.status
+          lastErr = null
+          if (upstream.status === 200) break
+          logLine(`上游返回 ${upstream.status}，第 ${attempt + 1} 次重试: ${target.slice(0, 80)}`)
+        } catch (fetchErr) {
+          lastErr = fetchErr
+          lastStatus = 0
+          logLine(`上游网络异常（${fetchErr.code || fetchErr.message}），第 ${attempt + 1} 次重试: ${target.slice(0, 80)}`)
+        }
+        if (attempt < 2) {
+          await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)))
+        }
+      }
+      if (lastErr) {
+        logLine(`上游网络最终失败: ${lastErr.message}，返回502`)
+        res.status(502).send(lastErr.message || 'Upstream network error')
+        return
       }
       if (lastStatus !== 200) {
         logLine(`上游最终失败 status=${lastStatus}，返回502`)
@@ -227,7 +242,9 @@ function registerStripchatRoutes (server) {
       }
       const rewritten = await rewritePlaylist(upstream.data, target)
       if (rewritten.decryptedCount === 0 && /MOUFLON:URI/.test(upstream.data)) {
-        logLine(`WARN 播放列表有加密分片但0个被解密（pkey=${rewritten.pkey}），ffmpeg可能断流`)
+        logLine(`WARN 播放列表有加密分片但0个被解密（pkey=${rewritten.pkey}），返回503触发 ffmpeg 重连`)
+        res.status(503).send('Playlist decryption unavailable')
+        return
       }
       res.set('Content-Type', 'application/vnd.apple.mpegurl')
       res.set('Cache-Control', 'no-cache')

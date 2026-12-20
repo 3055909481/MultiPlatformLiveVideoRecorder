@@ -58,7 +58,13 @@
         <el-table-column
             label="状态">
           <template scope="scope">
-            <el-button v-if="scope.row.settings.autoCheck && (scope.row.status === 0)" icon="el-icon-loading" size="mini">等待中..</el-button>
+            <template v-if="scope.row.settings.autoCheck && (scope.row.status === 0)">
+              <el-tooltip v-if="getRetryTooltip(scope.row)" placement="top">
+                <div slot="content">{{getRetryTooltip(scope.row)}}</div>
+                <el-button type="warning" icon="el-icon-time" size="mini">退避中..</el-button>
+              </el-tooltip>
+              <el-button v-else icon="el-icon-loading" size="mini">等待中..</el-button>
+            </template>
             <el-button v-else-if="scope.row.status === -1" type="primary" icon="el-icon-loading" size="mini">检查中..</el-button>
             <el-button v-else-if="scope.row.status === 0" size="mini" disabled>未检查</el-button>
             <el-button v-else type="success" size="mini" icon="el-icon-loading">录制中{{getElapsedText(scope.row)}}</el-button>
@@ -150,9 +156,9 @@ export default {
   name: 'Index',
   components: {CommonPage},
   created () {
-    // 每秒刷新一次，仅在有录制中任务时更新，用于实时显示「已录制时长」
+    // 每秒刷新一次，仅在有录制中或退避中的任务时更新
     this._nowTimer = setInterval(() => {
-      if (this.tableData && this.tableData.some(row => row.status === 1)) {
+      if (this.tableData && this.tableData.some(row => row.status === 1 || this.isInBackoff(row))) {
         this.now = Date.now()
       }
     }, 1000)
@@ -216,6 +222,18 @@ export default {
     next()
   },
   methods: {
+    isInBackoff (row) {
+      if (!row || !this.$manager || !this.$manager.recordManager) return false
+      const info = this.$manager.recordManager.getTaskRetryInfo(row._id)
+      return !!(info && info.retryAt > Date.now())
+    },
+    getRetryTooltip (row) {
+      if (!row || !this.$manager || !this.$manager.recordManager) return ''
+      const info = this.$manager.recordManager.getTaskRetryInfo(row._id)
+      if (!info || info.retryAt <= this.now) return ''
+      const remainSec = Math.max(1, Math.ceil((info.retryAt - this.now) / 1000))
+      return `异常退避中（约 ${remainSec} 秒后重试）：${info.message || '网络波动'}`
+    },
     /**
      * 计算正在录制的任务已录制时长文本（依赖每秒更新的 this.now 触发重算）
      */
