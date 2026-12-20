@@ -577,10 +577,6 @@ const recordManager = new Vue({
             command.outputOptions('-reconnect_on_network_error', '1')
             command.outputOptions('-reconnect_on_http_error', '429,500,502,503,504')
             command.outputOptions('-reconnect_delay_max', '5')
-            const isHlsStream = result.streamUrl && (/\.m3u8(\?|$)/i.test(result.streamUrl) || result.streamUrl.indexOf('/gateway/stripchat/m3u8') > -1)
-            if (isHlsStream) {
-              command.outputOptions('-reconnect_at_eof', '1')
-            }
             // 根据不同平台设置不同输出操作
             Platform.setFFmpegOutputOptions(command, result.ffmpegCommandOutputOption)
             // 追加视频输出格式参数FFmpegOutputOptions
@@ -590,6 +586,10 @@ const recordManager = new Vue({
               .on('error', async (e) => {
                 const isManualStop = !!this.manualStopMap[recordId]
                 const duration = Date.now() - recordStartTime
+                const errMsg = (e && e.message) || '录制异常中断'
+                const isLocalFatal = this.isLocalFatalFfmpegError(errMsg)
+                const isStreamEnded = this.isStreamEndedFfmpegError(errMsg)
+                const isBackgroundCheck = !options || !options.showMessage
                 const rState = this.resumeState[recordId]
                 let resumeHandled = false
                 if (rState) {
@@ -603,6 +603,24 @@ const recordManager = new Vue({
                   delete this.resumeState[recordId]
                 }
 
+                let hasValidFile = false
+                try {
+                  hasValidFile = !!(actualOutputPath && fs.existsSync(actualOutputPath) && fs.statSync(actualOutputPath).size >= 1024)
+                } catch (statErr) {
+                  hasValidFile = false
+                }
+                if (!resumeHandled && !hasValidFile) {
+                  // 清理残余的空文件或损坏小文件（<1KB）
+                  try {
+                    if (actualOutputPath && fs.existsSync(actualOutputPath)) {
+                      fs.unlinkSync(actualOutputPath)
+                    }
+                  } catch (unlinkErr) {}
+                }
+
+                const treatAsCleanEnd = isManualStop || (isStreamEnded && hasValidFile && !isLocalFatal && duration >= 2 * 60 * 1000)
+                const dropEmptyStreamEnded = !resumeHandled && !hasValidFile && isBackgroundCheck && isStreamEnded
+
                 // 主动/分片停止不触发退避；非主动中断走指数退避防止重连风暴
                 let retryAt = new Date()
                 let backoff = 0
@@ -612,27 +630,46 @@ const recordManager = new Vue({
                 } else {
                   backoff = this.computeReconnectBackoff(recordId, duration)
                   retryAt = new Date(Date.now() + backoff - (Number(record.settings.checkWindow) || 10) * 1000)
-                  this.lastErrorMap[recordId] = {
-                    message: (e && e.message) || '录制异常中断',
-                    retryAt: Date.now() + backoff,
-                    updatedAt: Date.now()
+                  if (treatAsCleanEnd || dropEmptyStreamEnded) {
+                    delete this.lastErrorMap[recordId]
+                  } else {
+                    this.lastErrorMap[recordId] = {
+                      message: errMsg,
+                      retryAt: Date.now() + backoff,
+                      updatedAt: Date.now()
+                    }
                   }
                 }
-                console.log({m: 'ffmpeg error!!!', e, durationMs: duration, backoffMs: backoff, isManualStop})
+                console.log({m: 'ffmpeg error!!!', e, durationMs: duration, backoffMs: backoff, isManualStop, isStreamEnded, hasValidFile})
 
                 await this.$dbs.record._update_({_id: recordId}, {$set: {status: this.recordStatus.waitToCheck, lastCheckTime: retryAt}}, {})
                   .then(async _ => {
                     if (!resumeHandled) {
-                      const nextStatus = isManualStop ? this.recordHistoryStatus.success : this.recordHistoryStatus.failed
-                      await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
-                        $set: {
-                          status: nextStatus,
-                          stopRecordTime: new Date(),
-                          errorMessage: isManualStop ? null : ((e && e.message) || '录制异常中断')
-                        }
-                      }, {})
+                      if (dropEmptyStreamEnded) {
+                        await this.$dbs.recordHistory._remove_({_id: recordHistoryDoc._id}, {})
+                      } else if (isManualStop || (hasValidFile && !isLocalFatal)) {
+                        await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
+                          $set: {
+                            status: this.recordHistoryStatus.success,
+                            stopRecordTime: new Date(),
+                            errorMessage: null
+                          }
+                        }, {})
+                      } else {
+                        await this.$dbs.recordHistory._update_({_id: recordHistoryDoc._id}, {
+                          $set: {
+                            status: this.recordHistoryStatus.failed,
+                            stopRecordTime: new Date(),
+                            errorMessage: errMsg
+                          }
+                        }, {})
+                      }
                     }
-                    this.handlerListener().error(options, record, e)
+                    if (treatAsCleanEnd || dropEmptyStreamEnded) {
+                      this.handlerListener().end(options, record)
+                    } else {
+                      this.handlerListener().error(options, record, e)
+                    }
                     this.removeStopCallback(recordId)
                   }).catch(e1 => {
                     this.handlerListener().error(options, record, e1)
@@ -960,6 +997,12 @@ const recordManager = new Vue({
       })
     },
 
+    isLocalFatalFfmpegError (errMsg) {
+      return /No space left on device|ENOSPC|Permission denied|EACCES|Invalid argument|Unable to find a suitable output format|Read-only file system/i.test(errMsg || '')
+    },
+    isStreamEndedFfmpegError (errMsg) {
+      return /404 Not Found|410 Gone|code 3419392776/i.test(errMsg || '')
+    },
     /**
      * 计算录制异常中断后的重连退避时间（毫秒）。
      * 短时中断视为网络异常，连续异常时指数退避；录制较久后中断则视为偶发，重置计数。

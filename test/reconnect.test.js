@@ -98,3 +98,55 @@ test('续录候选匹配允许异常中断但拒绝格式或画质不一致', ()
   assert.equal(canResumeCandidate({status: 2, size: 4096, format: 'mp4', qualityCode: 'LG'}, 'flv', 'LG'), false)
   assert.equal(canResumeCandidate({status: 2, size: 4096, format: 'flv', qualityCode: 'GQ'}, 'flv', 'LG'), false)
 })
+
+function isLocalFatalFfmpegError (errMsg) {
+  return /No space left on device|ENOSPC|Permission denied|EACCES|Invalid argument|Unable to find a suitable output format|Read-only file system/i.test(errMsg || '')
+}
+
+function isStreamEndedFfmpegError (errMsg) {
+  return /404 Not Found|410 Gone|code 3419392776/i.test(errMsg || '')
+}
+
+function classifyFfmpegError ({errMsg, hasValidFile, isManualStop, isBackgroundCheck}) {
+  const isLocalFatal = isLocalFatalFfmpegError(errMsg)
+  const isStreamEnded = isStreamEndedFfmpegError(errMsg)
+  if (!hasValidFile && isBackgroundCheck && isStreamEnded) return 'drop'
+  if (isManualStop || (hasValidFile && !isLocalFatal)) return 'success'
+  return 'failed'
+}
+
+test('录出有效文件后遇到404关播判定为success', () => {
+  assert.equal(classifyFfmpegError({
+    errMsg: 'ffmpeg exited with code 3419392776: Server returned 404 Not Found',
+    hasValidFile: true,
+    isManualStop: false,
+    isBackgroundCheck: true
+  }), 'success')
+})
+
+test('录出有效文件但磁盘空间不足仍判定为failed', () => {
+  assert.equal(classifyFfmpegError({
+    errMsg: 'av_interleaved_write_frame(): No space left on device',
+    hasValidFile: true,
+    isManualStop: false,
+    isBackgroundCheck: true
+  }), 'failed')
+})
+
+test('后台自动检查启动即404且无有效文件时丢弃空记录', () => {
+  assert.equal(classifyFfmpegError({
+    errMsg: 'Server returned 404 Not Found',
+    hasValidFile: false,
+    isManualStop: false,
+    isBackgroundCheck: true
+  }), 'drop')
+})
+
+test('手动点击录制启动即404且无有效文件时仍判定为failed', () => {
+  assert.equal(classifyFfmpegError({
+    errMsg: 'Server returned 404 Not Found',
+    hasValidFile: false,
+    isManualStop: false,
+    isBackgroundCheck: false
+  }), 'failed')
+})

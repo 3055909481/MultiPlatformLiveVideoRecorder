@@ -220,6 +220,9 @@ function registerStripchatRoutes (server) {
           lastStatus = upstream.status
           lastErr = null
           if (upstream.status === 200) break
+          if (upstream.status === 404 || upstream.status === 410) {
+            if (attempt >= 1) break
+          }
           logLine(`上游返回 ${upstream.status}，第 ${attempt + 1} 次重试: ${target.slice(0, 80)}`)
         } catch (fetchErr) {
           lastErr = fetchErr
@@ -233,6 +236,11 @@ function registerStripchatRoutes (server) {
       if (lastErr) {
         logLine(`上游网络最终失败: ${lastErr.message}，返回502`)
         res.status(502).send(lastErr.message || 'Upstream network error')
+        return
+      }
+      if (lastStatus === 404 || lastStatus === 410) {
+        logLine(`上游资源已下线 status=${lastStatus}，透传给 ffmpeg`)
+        res.status(lastStatus).send('Upstream status ' + lastStatus)
         return
       }
       if (lastStatus !== 200) {
